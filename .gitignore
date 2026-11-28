@@ -1,0 +1,20 @@
+# Secrets and local environment
+.env
+.venv/
+
+# Browser profile (holds logins)
+chrome-profile/
+
+# Agent output: client work and the old single-agent output folder
+clients/
+output/
+
+# Python and test leftovers
+__pycache__/
+.pytest_cache/
+tests/results/
+tests/.tool_cache/
+
+# Tooling state
+.omc/*
+!.omc/skills/

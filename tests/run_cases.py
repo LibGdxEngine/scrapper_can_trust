@@ -1,0 +1,199 @@
+"""Run the research agent on test cases and check the results automatically.
+
+Cheap by default: Haiku 5.5, no browser, Tavily results cached on disk.
+
+    python tests/run_cases.py                         # all cases, cheap mode
+    python tests/run_cases.py --cases coffee-germany-exploring,vague-request
+    python tests/run_cases.py --model claude-sonnet-5-5 --browser   # gold run
+    python tests/run_cases.py --list
+
+Each case writes to tests/results/<timestamp>/<case>/ (reports, log.txt) and the
+run ends with a pass/fail table, also saved as summary.md.
+"""
+
+import argparse
+import asyncio
+import contextlib
+import json
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import yaml  # noqa: E402
+from langgraph.types import Command  # noqa: E402
+
+import market_researcher as mr  # noqa: E402  (importing does not start a run)
+from checks import run_checks  # noqa: E402
+from research_tools import reset_suggest_cache  # noqa: E402
+from run_tracker import RunTracker  # noqa: E402
+from tool_cache import ToolCache  # noqa: E402
+
+CASES_FILE = Path(__file__).resolve().parent / "cases.yaml"
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
+CACHE_DIR = Path(__file__).resolve().parent / ".tool_cache"
+WALL_WORDS = ("captcha", "robot", "log in", "login", "sign in", "تسجيل", "wall")
+MAX_INTERRUPTS = 6
+CASE_TIMEOUT_S = 1200
+
+
+class RecordingTracker(RunTracker):
+    """RunTracker that also keeps a list of tool calls for the checks."""
+
+    def __init__(self):
+        super().__init__()
+        self.events: list[dict] = []
+        self._names: dict = {}
+
+    def on_tool_start(self, serialized, input_str, *, run_id, metadata=None, inputs=None, **kw):
+        name = (serialized or {}).get("name") or kw.get("name") or "tool"
+        self._names[run_id] = name
+        self.events.append({"type": "tool_start", "name": name,
+                            "inputs": inputs if isinstance(inputs, dict) else {}})
+        super().on_tool_start(serialized, input_str, run_id=run_id, metadata=metadata,
+                              inputs=inputs, **kw)
+
+    def on_tool_end(self, output, *, run_id, **kw):
+        content = getattr(output, "content", output)
+        self.events.append({"type": "tool_end", "name": self._names.get(run_id, "?"),
+                            "output": str(content)[:2000]})
+        super().on_tool_end(output, run_id=run_id, **kw)
+
+    def total_cost(self) -> float:
+        return sum(u["cost"] for u in self.usage.values())
+
+
+def answer_for(question: str, case: dict, asked: int) -> str:
+    """Scripted human: intake answers first, 'skip' for walls, otherwise proceed."""
+    if any(w in question.lower() for w in WALL_WORDS):
+        return "skip"
+    if asked == 0:
+        return case["intake_answers"]
+    return "Use your best judgment and proceed."
+
+
+async def run_case(case: dict, out_dir: Path, model_name: str, stagehand, cache: ToolCache):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    reset_suggest_cache()
+    tracker = RecordingTracker()
+    agent = mr.build_agent(model=mr.make_model(model_name), stagehand=stagehand,
+                           output_dir=out_dir, tool_wrapper=cache.wrap)
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}, "callbacks": [tracker],
+              "recursion_limit": 1000}
+    pending = {"messages": [{"role": "user", "content": case["question"]}]}
+    asked, retried, error = 0, False, ""
+    started = time.time()
+
+    with open(out_dir / "log.txt", "w", encoding="utf-8") as log, contextlib.redirect_stdout(log):
+        while True:
+            try:
+                result = await asyncio.wait_for(agent.ainvoke(pending, config), CASE_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                error = f"timeout after {CASE_TIMEOUT_S}s"
+                break
+            except Exception as exc:  # retry once from the last checkpoint, like chat()
+                print(f"Run failed: {type(exc).__name__}: {exc}")
+                if retried:
+                    error = f"{type(exc).__name__}: {exc}"
+                    break
+                retried, pending = True, None
+                continue
+            if "__interrupt__" in result:
+                question = str(result["__interrupt__"][0].value)
+                if asked >= MAX_INTERRUPTS:
+                    error = "too many questions to the human"
+                    break
+                answer = answer_for(question, case, asked)
+                print(f"\nAgent needs you: {question}\n[auto-reply] {answer}")
+                asked += 1
+                pending = Command(resume=answer)
+                continue
+            print("\n" + result["messages"][-1].text)
+            break
+        print(tracker.summary())
+
+    checks = run_checks(case, out_dir, tracker.events)
+    if error:
+        checks.insert(0, ("run finished", "FAIL", error))
+    (out_dir / "checks.json").write_text(json.dumps(checks, ensure_ascii=False, indent=1),
+                                         encoding="utf-8")
+    return {"case": case["name"], "seconds": round(time.time() - started),
+            "cost": round(tracker.total_cost(), 4), "checks": checks}
+
+
+def write_summary(results: list[dict], run_dir: Path, args) -> str:
+    lines = [f"# Test run {run_dir.name}",
+             f"Model: {args.model} | browser: {'yes' if args.browser else 'no'}", "",
+             "| Case | Result | Fails | Warns | Time | Cost $ |", "|---|---|---|---|---|---|"]
+    for r in results:
+        fails = [c for c in r["checks"] if c[1] == "FAIL"]
+        warns = [c for c in r["checks"] if c[1] == "WARN"]
+        lines.append(f"| {r['case']} | {'FAIL' if fails else 'PASS'} | {len(fails)} | "
+                     f"{len(warns)} | {r['seconds']}s | {r['cost']:.3f} |")
+    total = sum(r["cost"] for r in results)
+    lines += ["", f"**Total model cost: ${total:.3f}** (Tavily not included)", ""]
+    for r in results:
+        bad = [c for c in r["checks"] if c[1] in ("FAIL", "WARN")]
+        if bad:
+            lines.append(f"## {r['case']}")
+            lines += [f"- {status} {name}: {detail}" for name, status, detail in bad]
+            lines.append("")
+    text = "\n".join(lines)
+    (run_dir / "summary.md").write_text(text, encoding="utf-8")
+    return text
+
+
+async def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--cases", default="all", help="comma-separated case names, or 'all'")
+    parser.add_argument("--model", default="claude-haiku-5-5")
+    parser.add_argument("--browser", action="store_true", help="use a real Chrome (slow, costly)")
+    parser.add_argument("--refresh-cache", action="store_true", help="ignore cached Tavily results")
+    parser.add_argument("--list", action="store_true", help="list case names and exit")
+    args = parser.parse_args()
+
+    cases = yaml.safe_load(CASES_FILE.read_text(encoding="utf-8"))["cases"]
+    if args.list:
+        print("\n".join(c["name"] for c in cases))
+        return
+    if args.cases != "all":
+        wanted = [n.strip() for n in args.cases.split(",")]
+        unknown = set(wanted) - {c["name"] for c in cases}
+        if unknown:
+            sys.exit(f"Unknown case(s): {', '.join(sorted(unknown))}. Use --list.")
+        cases = [c for c in cases if c["name"] in wanted]
+
+    run_dir = RESULTS_DIR / datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    cache = ToolCache(CACHE_DIR, refresh=args.refresh_cache)
+    browser = stagehand = None
+    if args.browser:
+        browser = await mr.local_browser.launch(headless=False, user_data_dir=mr.PROFILE_DIR,
+                                                preserve_user_data_dir=True)
+        stagehand = await mr.Stagehand.create(browser=browser)
+
+    results = []
+    try:
+        for i, case in enumerate(cases, 1):
+            print(f"[{i}/{len(cases)}] {case['name']} ...", flush=True)
+            r = await run_case(case, run_dir / case["name"], args.model, stagehand, cache)
+            fails = sum(c[1] == "FAIL" for c in r["checks"])
+            print(f"    {'FAIL' if fails else 'PASS'} ({fails} failed checks), "
+                  f"{r['seconds']}s, ${r['cost']:.3f}", flush=True)
+            results.append(r)
+    finally:
+        if browser:
+            await browser.close()
+        if results:
+            print("\n" + write_summary(results, run_dir, args))
+            print(f"\nTavily cache: {cache.hits} hits, {cache.misses} paid calls")
+            print(f"Results: {run_dir}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

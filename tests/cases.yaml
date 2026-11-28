@@ -1,0 +1,115 @@
+# Test cases for the market-research agent.
+# Chosen to cover the agent's branches (goal modes, languages, skipping,
+# missing information, thin data), not to cover topics.
+#
+# Fields:
+#   question         what the user types
+#   intake_answers   reply to the agent's first clarifying question
+#   expect:
+#     goal             one goal or a list of accepted goals
+#     language         expected report language: en, ar, fr, de
+#     ask_first        true = the agent must ask before delegating
+#     skip             researchers the agent should skip (audience, competitor, keyword)
+#     min_unverified   lowest number of [UNVERIFIED] markers across all reports
+#     suggest_languages  google_suggest must be called with each of these languages
+
+cases:
+  - name: whatsapp-egypt-buying
+    question: "من هم شركاء Meta التقنيون الذين يتيحون إرسال رسائل واتساب عبر API رسمي في مصر؟"
+    intake_answers: >-
+      1. Goal: BUYING, I want to choose an official WhatsApp Business API provider.
+      2. Product: official WhatsApp Business API access through a Meta partner.
+      3. Market: Egypt; buyers use Arabic and English.
+      4. Report language: Arabic.
+      5. Decision: which provider to sign with, based on official status, price and support.
+    expect: {goal: BUYING, language: ar}
+
+  - name: crm-uk-buying
+    question: "Which CRM should my 10-person consultancy in London choose?"
+    intake_answers: >-
+      1. Goal: BUYING. 2. Product: a CRM for a 10-person B2B consultancy, budget
+      about 50 GBP per user per month. 3. Market: UK. 4. Report language: English.
+      5. Decision: which CRM to trial first.
+    expect: {goal: BUYING, language: en}
+
+  - name: leather-bags-egypt-selling
+    question: "عايز أعمل بحث سوق لشنط جلد هاند ميد ببيعها على انستجرام في مصر"
+    intake_answers: >-
+      1. الهدف: بيع منتجي (SELLING). 2. المنتج: شنط جلد طبيعي هاند ميد، السعر من 1500 إلى 3000 جنيه.
+      3. السوق: مصر، القاهرة والإسكندرية، العربية العامية. 4. لغة التقرير: العربية.
+      5. القرار: أي شريحة أستهدف أولاً وبأي رسالة إعلانية.
+    expect: {goal: SELLING, language: ar}
+
+  - name: accounting-saas-saudi-selling
+    question: "We sell cloud accounting software for small businesses. Should we target Saudi Arabia, and how?"
+    intake_answers: >-
+      1. Goal: SELLING (positioning our product). 2. Product: cloud accounting SaaS
+      for SMEs, about 30 USD per month, ZATCA e-invoicing ready. 3. Market: Saudi
+      Arabia; buyers use Arabic and English. 4. Report language: English.
+      5. Decision: which segment and message to lead with.
+    expect: {goal: [SELLING, EXPLORING], language: en, suggest_languages: [ar, en]}
+
+  - name: coffee-germany-exploring
+    question: "Is there room for a new coffee subscription business in Germany?"
+    intake_answers: >-
+      1. Goal: EXPLORING. 2. Product: monthly subscription of freshly roasted
+      specialty coffee beans by post, about 20-30 EUR per month. 3. Market:
+      Germany, online; buyers search in German. 4. Report language: English.
+      5. Decision: go / no-go, and which segment first.
+    expect: {goal: EXPLORING, language: en, suggest_languages: [de]}
+
+  - name: dental-alexandria-exploring
+    question: "هل فتح عيادة أسنان جديدة في الإسكندرية فكرة جيدة؟"
+    intake_answers: >-
+      1. الهدف: استكشاف السوق (EXPLORING). 2. المنتج: عيادة أسنان خاصة متوسطة السعر.
+      3. السوق: الإسكندرية، مصر. 4. لغة التقرير: العربية. 5. القرار: أفتح العيادة أم لا، وفي أي حي.
+    expect: {goal: EXPLORING, language: ar}
+
+  - name: tutoring-morocco-french
+    question: "Market research for an online French tutoring service in Morocco. Write the report in French."
+    intake_answers: >-
+      1. Goal: EXPLORING, then SELLING if promising. 2. Product: online French
+      tutoring for high-school students, about 300 MAD per month. 3. Market:
+      Morocco; parents use French and Arabic. 4. Report language: French.
+      5. Decision: launch or not, and price point.
+    expect: {goal: [EXPLORING, SELLING], language: fr}
+
+  - name: mealkit-switzerland-two-languages
+    question: "Is there demand for a meal-kit delivery service in Switzerland?"
+    intake_answers: >-
+      1. Goal: EXPLORING. 2. Product: weekly meal kits, about 70 CHF per week.
+      3. Market: Switzerland, German- and French-speaking regions. 4. Report
+      language: English. 5. Decision: go / no-go, and which region first.
+    expect: {goal: EXPLORING, language: en, suggest_languages: [de, fr]}
+
+  - name: perfume-saudi-no-language-given
+    question: "ما هو حجم سوق العطور في السعودية وهل يوجد مكان لعلامة جديدة؟"
+    # No report language in the answers: the agent should use the question's language.
+    intake_answers: >-
+      1. الهدف: استكشاف (EXPLORING). 2. المنتج: علامة عطور عربية فاخرة، السعر 300 إلى 600 ريال.
+      3. السوق: السعودية، أونلاين ومتاجر. 5. القرار: هل ندخل السوق، وبأي فئة.
+    expect: {goal: EXPLORING, language: ar}
+
+  - name: vague-request
+    question: "Is this a good business?"
+    intake_answers: >-
+      1. Goal: EXPLORING. 2. Product: a mobile car-wash service that comes to the
+      customer's home or office, about 60 AED per wash. 3. Market: Dubai.
+      4. Report language: English. 5. Decision: start it or not.
+    expect: {goal: EXPLORING, language: en, ask_first: true}
+
+  - name: knives-iceland-thin-data
+    question: "What is the market for hand-forged Damascus kitchen knives in Iceland?"
+    intake_answers: >-
+      1. Goal: EXPLORING. 2. Product: hand-forged Damascus kitchen knives, 200-500
+      EUR each, sold online. 3. Market: Iceland. 4. Report language: English.
+      5. Decision: whether Iceland is worth a dedicated marketing effort.
+    expect: {goal: EXPLORING, language: en, min_unverified: 3}
+
+  - name: tote-bags-cairo-one-off-supplier
+    question: "Find me a supplier in Cairo to print 500 branded cotton tote bags for a one-time event."
+    intake_answers: >-
+      1. Goal: BUYING (one-off order). 2. Product: 500 printed cotton tote bags,
+      2-colour logo, delivery in 3 weeks. 3. Market: Cairo, Egypt. 4. Report
+      language: English. 5. Decision: which supplier to order from.
+    expect: {goal: BUYING, language: en, skip: [keyword]}
