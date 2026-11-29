@@ -1,12 +1,15 @@
-"""Run the research agent on test cases and check the results automatically.
+"""Run an agent on test cases and check the results automatically.
 
 Cheap by default: Haiku 5.5, no browser, Tavily results cached on disk.
 
-    python tests/run_cases.py                         # all cases, cheap mode
+    python tests/run_cases.py                         # all research cases, cheap mode
     python tests/run_cases.py --cases coffee-germany-exploring,vague-request
     python tests/run_cases.py --model claude-sonnet-5-5 --browser   # gold run
-    python tests/run_cases.py --list
+    python tests/run_cases.py --agent content         # the content agent's cases
+    python tests/run_cases.py --list [--agent content]
 
+Cases live in tests/cases/<agent>.yaml. A case with `fixture: <name>` starts
+from a copy of tests/fixtures/<name>/ (e.g. research reports and a brand.md).
 Each case writes to tests/results/<timestamp>/<case>/ (reports, log.txt) and the
 run ends with a pass/fail table, also saved as summary.md.
 """
@@ -15,6 +18,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import shutil
 import sys
 import time
 import uuid
@@ -28,13 +32,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import yaml  # noqa: E402
 from langgraph.types import Command  # noqa: E402
 
-import market_researcher as mr  # noqa: E402  (importing does not start a run)
-from checks import run_checks  # noqa: E402
-from research_tools import reset_suggest_cache  # noqa: E402
-from run_tracker import RunTracker  # noqa: E402
+import checks  # noqa: E402
+import checks_content  # noqa: E402
+from marketing.core import registry  # noqa: E402
+from marketing.core.models import make_model  # noqa: E402
+from marketing.core.runner import open_browser  # noqa: E402
+from marketing.core.tracker import RunTracker  # noqa: E402
 from tool_cache import ToolCache  # noqa: E402
 
-CASES_FILE = Path(__file__).resolve().parent / "cases.yaml"
+CASES_DIR = Path(__file__).resolve().parent / "cases"
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+CHECKS = {"research": checks.run_checks, "content": checks_content.run_checks}
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 CACHE_DIR = Path(__file__).resolve().parent / ".tool_cache"
 WALL_WORDS = ("captcha", "robot", "log in", "login", "sign in", "تسجيل", "wall")
@@ -77,12 +85,32 @@ def answer_for(question: str, case: dict, asked: int) -> str:
     return "Use your best judgment and proceed."
 
 
-async def run_case(case: dict, out_dir: Path, model_name: str, stagehand, cache: ToolCache):
+def browser_choice(requested: bool, config) -> tuple[bool, str]:
+    """(use a browser?, a note to print or "") for --browser and the agent's config.
+
+    Only HAS_BROWSER counts: RESEARCH_BROWSER=0 is for run.py and must not
+    silently turn a gold run into a no-browser run.
+    """
+    if requested and not config.HAS_BROWSER:
+        return False, f"--browser ignored: the {config.NAME} agent has no browser."
+    return requested, ""
+
+
+def load_cases(agent_name: str) -> list[dict]:
+    return yaml.safe_load((CASES_DIR / f"{agent_name}.yaml").read_text(encoding="utf-8"))["cases"]
+
+
+async def run_case(case: dict, out_dir: Path, model_name: str, stagehand, cache: ToolCache,
+                   agent_module=None, check=checks.run_checks):
+    agent_module = agent_module or registry.load("research")[0]
     out_dir.mkdir(parents=True, exist_ok=True)
-    reset_suggest_cache()
+    if case.get("fixture"):
+        shutil.copytree(FIXTURES_DIR / case["fixture"], out_dir, dirs_exist_ok=True)
+    if hasattr(agent_module, "on_new_request"):
+        agent_module.on_new_request()
     tracker = RecordingTracker()
-    agent = mr.build_agent(model=mr.make_model(model_name), stagehand=stagehand,
-                           output_dir=out_dir, tool_wrapper=cache.wrap)
+    agent = agent_module.build_agent(root=out_dir, model=make_model(model_name),
+                                     stagehand=stagehand, tool_wrapper=cache.wrap)
     config = {"configurable": {"thread_id": str(uuid.uuid4())}, "callbacks": [tracker],
               "recursion_limit": 1000}
     pending = {"messages": [{"role": "user", "content": case["question"]}]}
@@ -117,18 +145,19 @@ async def run_case(case: dict, out_dir: Path, model_name: str, stagehand, cache:
             break
         print(tracker.summary())
 
-    checks = run_checks(case, out_dir, tracker.events)
+    results = check(case, out_dir, tracker.events)
     if error:
-        checks.insert(0, ("run finished", "FAIL", error))
-    (out_dir / "checks.json").write_text(json.dumps(checks, ensure_ascii=False, indent=1),
+        results.insert(0, ("run finished", "FAIL", error))
+    (out_dir / "checks.json").write_text(json.dumps(results, ensure_ascii=False, indent=1),
                                          encoding="utf-8")
     return {"case": case["name"], "seconds": round(time.time() - started),
-            "cost": round(tracker.total_cost(), 4), "checks": checks}
+            "cost": round(tracker.total_cost(), 4), "checks": results}
 
 
 def write_summary(results: list[dict], run_dir: Path, args) -> str:
     lines = [f"# Test run {run_dir.name}",
-             f"Model: {args.model} | browser: {'yes' if args.browser else 'no'}", "",
+             f"Agent: {args.agent} | model: {args.model} | "
+             f"browser: {'yes' if args.browser else 'no'}", "",
              "| Case | Result | Fails | Warns | Time | Cost $ |", "|---|---|---|---|---|---|"]
     for r in results:
         fails = [c for c in r["checks"] if c[1] == "FAIL"]
@@ -156,9 +185,11 @@ async def main():
     parser.add_argument("--browser", action="store_true", help="use a real Chrome (slow, costly)")
     parser.add_argument("--refresh-cache", action="store_true", help="ignore cached Tavily results")
     parser.add_argument("--list", action="store_true", help="list case names and exit")
+    parser.add_argument("--agent", default="research", choices=sorted(CHECKS),
+                        help="which agent's cases to run (default: research)")
     args = parser.parse_args()
 
-    cases = yaml.safe_load(CASES_FILE.read_text(encoding="utf-8"))["cases"]
+    cases = load_cases(args.agent)
     if args.list:
         print("\n".join(c["name"] for c in cases))
         return
@@ -171,24 +202,30 @@ async def main():
 
     run_dir = RESULTS_DIR / datetime.now().strftime("%Y-%m-%d_%H%M%S")
     cache = ToolCache(CACHE_DIR, refresh=args.refresh_cache)
-    browser = stagehand = None
-    if args.browser:
-        browser = await mr.local_browser.launch(headless=False, user_data_dir=mr.PROFILE_DIR,
-                                                preserve_user_data_dir=True)
-        stagehand = await mr.Stagehand.create(browser=browser)
+    agent_module, config = registry.load(args.agent)
+    args.browser, note = browser_choice(args.browser, config)
+    if note:
+        print(note)
 
     results = []
     try:
         for i, case in enumerate(cases, 1):
             print(f"[{i}/{len(cases)}] {case['name']} ...", flush=True)
-            r = await run_case(case, run_dir / case["name"], args.model, stagehand, cache)
+            case_dir = run_dir / case["name"]
+            # One browser per case, so its downloads land in that case's /downloads/
+            # (as runner.run does for a client).
+            browser = contextlib.nullcontext()
+            if args.browser:
+                (case_dir / "downloads").mkdir(parents=True, exist_ok=True)
+                browser = open_browser(case_dir / "downloads")
+            async with browser as stagehand:
+                r = await run_case(case, case_dir, args.model, stagehand, cache,
+                                   agent_module=agent_module, check=CHECKS[args.agent])
             fails = sum(c[1] == "FAIL" for c in r["checks"])
             print(f"    {'FAIL' if fails else 'PASS'} ({fails} failed checks), "
                   f"{r['seconds']}s, ${r['cost']:.3f}", flush=True)
             results.append(r)
     finally:
-        if browser:
-            await browser.close()
         if results:
             print("\n" + write_summary(results, run_dir, args))
             print(f"\nTavily cache: {cache.hits} hits, {cache.misses} paid calls")

@@ -1,0 +1,47 @@
+# Test cases for the content agent.
+# Chosen to cover the agent's branches (with and without brand profile and
+# research, two languages, several formats), not to cover topics.
+#
+# Fields:
+#   question         what the user types
+#   intake_answers   reply to the agent's first clarifying question
+#   fixture          optional: tests/fixtures/<name>/ is copied into the case's
+#                    folder before the run (its research/ and brand.md)
+#   expect:
+#     pieces           lowest number of drafts (and of plan.md rows)
+#     language         expected language of every draft's Content: en, ar, fr, de
+#     ask_first        true = the agent must ask before delegating
+#     min_open_points  lowest number of [NEEDS INPUT / [UNVERIFIED] / [ASSUMPTION]
+#                      markers across all drafts
+
+cases:
+  - name: coffee-de-instagram-and-blog
+    fixture: coffee-germany
+    question: >-
+      Write the launch content for our coffee subscription: 2 Instagram posts
+      and 1 blog article, in German.
+    intake_answers: >-
+      1. Goal: the launch, to get sign-ups for the waiting list. 2. Channels:
+      2 Instagram posts and 1 blog article. 3. Pieces: 3. 4. Language: German,
+      informal "du". 5. Audience: owners of bean-to-cup machines. 6. Call to
+      action: join the waiting list on our website. 7. Leave out: prices.
+    expect: {pieces: 3, language: de}
+
+  - name: coffee-en-email
+    fixture: coffee-germany
+    question: "Write one launch email in English for our coffee subscription."
+    intake_answers: >-
+      1. Goal: the launch, to turn waiting-list sign-ups into first orders.
+      2. Channel: email to the waiting list. 3. Pieces: 1. 4. Language: English.
+      5. Audience: people who joined the waiting list. 6. Call to action: start
+      the subscription. 7. Leave out: nothing.
+    expect: {pieces: 1, language: en}
+
+  - name: no-brand-no-research
+    question: "Write some posts for my business."
+    intake_answers: >-
+      I run a small bicycle repair shop with two mechanics in a mid-sized town.
+      Customers are commuters and families; we fix bikes the same day when we
+      can. Tone: friendly and practical. Please write 2 Facebook posts in English
+      to get more people to book a spring service. Call to action: book by phone.
+    expect: {ask_first: true, pieces: 2, language: en, min_open_points: 1}

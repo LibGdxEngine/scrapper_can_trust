@@ -1,4 +1,4 @@
-"""Offline tests for research_tools.py, run_tracker.py, checks.py and tool_cache.py.
+"""Offline tests for marketing.tools, marketing.core.tracker, checks.py and tool_cache.py.
 
 Network calls are replaced with httpx.MockTransport, so these run without keys.
 """
@@ -12,22 +12,22 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.tools import tool
 
-import research_tools as rt
 from checks import detect_language, run_checks
-from run_tracker import RunTracker
+from marketing.core.tracker import RunTracker
+from marketing.tools import files, keywords, links
 from tool_cache import ToolCache
 
 
 # --- helpers ---------------------------------------------------------------
 
 def patch_http(monkeypatch, handler):
-    """Route research_tools' httpx clients through `handler(request) -> Response`."""
+    """Route the tools' httpx clients through `handler(request) -> Response`."""
     transport = httpx.MockTransport(handler)
     real_client, real_async = httpx.Client, httpx.AsyncClient
-    monkeypatch.setattr(rt.httpx, "Client", lambda **kw: real_client(transport=transport, **kw))
-    monkeypatch.setattr(rt.httpx, "AsyncClient",
+    monkeypatch.setattr(keywords.httpx, "Client", lambda **kw: real_client(transport=transport, **kw))
+    monkeypatch.setattr(links.httpx, "AsyncClient",
                         lambda **kw: real_async(transport=httpx.MockTransport(handler), **kw))
-    monkeypatch.setattr(rt.time, "sleep", lambda s: None)
+    monkeypatch.setattr(keywords.time, "sleep", lambda s: None)
 
 
 # --- google_suggest --------------------------------------------------------
@@ -42,19 +42,19 @@ def suggest_calls(monkeypatch):
         return httpx.Response(200, json=[params["q"], [params["q"] + " preis"]])
 
     patch_http(monkeypatch, handler)
-    rt.reset_suggest_cache()
+    keywords.reset_suggest_cache()
     return calls
 
 
 def test_suggest_returns_suggestions(suggest_calls):
-    out = rt.google_suggest.invoke({"query": "kaffee abo", "language": "de", "country": "de"})
+    out = keywords.google_suggest.invoke({"query": "kaffee abo", "language": "de", "country": "de"})
     assert "- kaffee abo preis" in out
     assert len(suggest_calls) == 1
 
 
 def test_suggest_blocks_repeats_ignoring_case_and_spaces(suggest_calls):
-    rt.google_suggest.invoke({"query": "kaffee abo", "language": "de", "country": "de"})
-    out = rt.google_suggest.invoke({"query": "Kaffee  Abo", "language": "DE", "country": "de",
+    keywords.google_suggest.invoke({"query": "kaffee abo", "language": "de", "country": "de"})
+    out = keywords.google_suggest.invoke({"query": "Kaffee  Abo", "language": "DE", "country": "de",
                                     "modifiers": ["test"]})
     assert "already looked up" in out
     # Only the new modifier went to the network: 1 (first call) + 1 ("kaffee abo test").
@@ -62,15 +62,15 @@ def test_suggest_blocks_repeats_ignoring_case_and_spaces(suggest_calls):
 
 
 def test_suggest_reset_allows_lookup_again(suggest_calls):
-    rt.google_suggest.invoke({"query": "x", "language": "en", "country": "us"})
-    rt.reset_suggest_cache()
-    out = rt.google_suggest.invoke({"query": "x", "language": "en", "country": "us"})
+    keywords.google_suggest.invoke({"query": "x", "language": "en", "country": "us"})
+    keywords.reset_suggest_cache()
+    out = keywords.google_suggest.invoke({"query": "x", "language": "en", "country": "us"})
     assert "already looked up" not in out
     assert len(suggest_calls) == 2
 
 
 def test_suggest_sends_lowercase_codes(suggest_calls):
-    rt.google_suggest.invoke({"query": "x", "language": "DE", "country": "DE"})
+    keywords.google_suggest.invoke({"query": "x", "language": "DE", "country": "DE"})
     assert suggest_calls[0]["hl"] == "de" and suggest_calls[0]["gl"] == "de"
 
 
@@ -87,7 +87,7 @@ def test_spreadsheet_reads_excel_saved_as_csv(tmp_path):
     (tmp_path / "downloads").mkdir()
     wb.save(tmp_path / "downloads" / "rates.csv")  # Excel content, .csv name
 
-    read = rt.make_read_spreadsheet(tmp_path)
+    read = files.make_read_spreadsheet(tmp_path)
     out = read.invoke({"file_path": "/downloads/rates.csv", "contains": "egypt"})
     assert "Egypt | 0.0644 | 0.0036" in out
     assert "Market | Marketing | Utility" in out  # headers kept (first rows)
@@ -96,13 +96,13 @@ def test_spreadsheet_reads_excel_saved_as_csv(tmp_path):
 def test_spreadsheet_reads_real_csv_with_filter(tmp_path):
     rows = ["title"] * 8 + ["Market,Price", "France,10", "Germany,12"]
     (tmp_path / "p.csv").write_text("\n".join(rows), encoding="utf-8")
-    read = rt.make_read_spreadsheet(tmp_path)
+    read = files.make_read_spreadsheet(tmp_path)
     out = read.invoke({"file_path": "/p.csv", "contains": "germany"})
     assert "Germany | 12" in out and "France" not in out
 
 
 def test_spreadsheet_blocks_paths_outside_root(tmp_path):
-    read = rt.make_read_spreadsheet(tmp_path / "inner")
+    read = files.make_read_spreadsheet(tmp_path / "inner")
     (tmp_path / "inner").mkdir()
     (tmp_path / "secret.csv").write_text("a,b", encoding="utf-8")
     assert read.invoke({"file_path": "/../secret.csv"}).startswith("Not found")
@@ -121,7 +121,7 @@ def test_check_links_classifies_links_and_future_years(tmp_path, monkeypatch):
     (tmp_path / "research" / "r.md").write_text(
         "Fact https://ok.example/a\nOld https://gone.example/b\n"
         "Blocked https://wall.example/c\nThe 2099 report says so.\n", encoding="utf-8")
-    check = rt.make_check_links(tmp_path)
+    check = links.make_check_links(tmp_path)
     out = asyncio.run(check.ainvoke({"file_path": "/research/r.md"}))
     assert "3 unique links, 1 ok, 2 need attention" in out
     assert "BROKEN (404): https://gone.example/b" in out
@@ -129,7 +129,7 @@ def test_check_links_classifies_links_and_future_years(tmp_path, monkeypatch):
     assert "line 4" in out  # the future year
 
 
-# --- run_tracker cost math -------------------------------------------------
+# --- tracker cost math -----------------------------------------------------
 
 def test_tracker_cost_for_sonnet_with_cache():
     msg = AIMessage(content="hi", response_metadata={"model_name": "claude-sonnet-5-5"},
@@ -198,4 +198,4 @@ def test_cache_answers_repeat_calls_from_disk(tmp_path):
 
 
 def test_cache_leaves_free_tools_alone(tmp_path):
-    assert ToolCache(tmp_path).wrap(rt.google_suggest) is rt.google_suggest
+    assert ToolCache(tmp_path).wrap(keywords.google_suggest) is keywords.google_suggest
