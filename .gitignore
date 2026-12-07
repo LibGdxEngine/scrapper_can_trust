@@ -4,9 +4,14 @@
 
 # Browser profile (holds logins)
 chrome-profile/
+chrome-profiles/
 
 # Agent output: client work and the old single-agent output folder
 clients/
+
+# Web app database (accounts, sessions, runs)
+web.db
+web.db-*
 output/
 
 # Python and test leftovers

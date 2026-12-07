@@ -14,7 +14,7 @@ from langchain_core.tools import StructuredTool
 from marketing.agents.content import agent as ca
 from marketing.agents.content import config, prompts
 from marketing.core import registry
-from marketing.core.prompt_parts import TODAY, brand_block
+from marketing.core.prompt_parts import TODAY_LINE, brand_block
 from marketing.core.workspace import MAX_BRAND_CHARS, read_brand
 from test_wiring import FakeModel, middleware_types, tool_names
 
@@ -87,9 +87,10 @@ def test_writer_and_editor_limits(captured, tmp_path):
     for name in ("tavily_search", "tavily_extract"):
         limit = writer[("ToolCallLimitMiddleware", name)]
         assert (limit.thread_limit, limit.exit_behavior) == (config.MAX_FACT_LOOKUPS, "continue")
-    assert middleware_types(subs["editor"]) == ["ModelCallLimitMiddleware"]
-    assert subs["editor"]["middleware"][0].thread_limit == config.MAX_EDITOR_MODEL_CALLS
-    assert captured.get("middleware") is None  # no browser anywhere
+    assert middleware_types(subs["editor"]) == ["TodayMiddleware", "BudgetMiddleware",
+                                                "OutageMiddleware", "ModelCallLimitMiddleware"]
+    assert subs["editor"]["middleware"][3].thread_limit == config.MAX_EDITOR_MODEL_CALLS
+    assert "StagehandMiddleware" not in middleware_types(captured)  # no browser anywhere
 
 
 def test_tool_wrapper_is_applied_to_tavily_only(captured, tmp_path):
@@ -179,7 +180,7 @@ def test_prompts_have_no_topic_specific_language():
     for word in ("coffee", "Kaffee", "Germany", "German", "WhatsApp", "Egypt", "Arabic"):
         assert word not in text, word
     for prompt in (prompts.LEAD_PROMPT, prompts.WRITER_PROMPT, prompts.EDITOR_PROMPT):
-        assert TODAY in prompt
+        assert TODAY_LINE in prompt  # the date itself is added at each call
 
 
 # --- behaviour with a real compiled agent ------------------------------------
@@ -402,7 +403,7 @@ def test_runner_hints_when_brand_profile_is_missing(has_brand, tmp_path, monkeyp
         (ws.root / "brand.md").write_text("Voice: calm.", encoding="utf-8")
     built = []
 
-    async def fake_chat(agent, before_request=None):
+    async def fake_chat(agent, before_request=None, **kwargs):
         built.append(agent)
 
     monkeypatch.setattr(runner, "chat", fake_chat)
@@ -428,8 +429,8 @@ def test_runner_run_wiring(use_browser, tmp_path, monkeypatch):
     log, stagehand, model = [], object(), no_model()
 
     @contextlib.asynccontextmanager
-    async def fake_open_browser(downloads_dir):
-        log.append(("browser", downloads_dir))
+    async def fake_open_browser(downloads_dir, profile_dir):
+        log.append(("browser", downloads_dir, profile_dir))
         yield stagehand
 
     def fake_build_agent(**kwargs):
@@ -438,21 +439,34 @@ def test_runner_run_wiring(use_browser, tmp_path, monkeypatch):
                     len(list(ws.root.glob("archive/*/research/old.md")))))
         return "agent"
 
-    async def fake_chat(agent, before_request=None):
-        log.append(("chat", agent, before_request))
+    async def fake_chat(agent, before_request=None, **kwargs):
+        log.append(("chat", agent, before_request, kwargs))
 
     monkeypatch.setattr(runner, "open_browser", fake_open_browser)
     monkeypatch.setattr(runner, "make_model", lambda name: model)
     monkeypatch.setattr(runner, "chat", fake_chat)
     monkeypatch.setattr(ra, "build_agent", fake_build_agent)
+    hook_calls = []
+    monkeypatch.setattr(ra, "on_new_request", lambda: hook_calls.append(1), raising=False)
     asyncio.run(runner.run(ra, rconfig, ws, use_browser=use_browser, model_name=None))
 
     kinds = [entry[0] for entry in log]
     assert kinds == (["browser", "build", "chat"] if use_browser else ["build", "chat"])
     if use_browser:
-        assert log[0][1] == ws.downloads
+        assert log[0][1] == ws.downloads and log[0][2] == ws.browser_profile
     _, kwargs, old_still_there, archived = log[kinds.index("build")]
     assert not old_still_there and archived == 1
     assert kwargs["root"] == ws.root and kwargs["model"] is model
     assert kwargs.get("stagehand") is (stagehand if use_browser else None)
-    assert log[-1] == ("chat", "agent", ra.on_new_request)
+    _, agent, before_request, kwargs = log[-1]
+    assert agent == "agent" and kwargs == {"new_thread_each_request": True}
+
+    # Each new request archives the previous request's reports and runs the
+    # agent's own hook (a second research topic must not continue the first).
+    (ws.root / "research" / "audience.md").write_text("coffee", encoding="utf-8")
+    before_request()
+    assert not (ws.root / "research" / "audience.md").exists()
+    assert len(list(ws.root.glob("archive/*/research/audience.md"))) == 1
+    assert len(list(ws.root.glob("archive/*/research/old.md"))) == 1  # not nested
+    assert hook_calls == [1]
+    assert (ws.root / "research").is_dir()  # recreated empty for the new request

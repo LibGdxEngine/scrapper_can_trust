@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Business profile{% endblock %}
+{% block content %}
+<h1>Your business profile</h1>
+<p class="hint">Answer what you can; only the questions marked * are required. Some questions
+appear only when they apply (for example, B2B or a local business). You can edit this any time.</p>
+<form method="post" action="/intake" id="intake">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% for section in sections %}
+  <div class="card">
+    <h2 style="margin-top:0">{{ section }}</h2>
+    {% for q in questions if q.section == section %}
+    <div class="q" {% if q.when %}data-when-key="{{ q.when.key }}" data-when-words="{{ q.when.words|join('|') }}"{% endif %}>
+      <label for="{{ q.key }}">{{ q.text }}{% if q.required %} *{% endif %}</label>
+      {% if q.example %}<div class="hint">e.g. {{ q.example }}</div>{% endif %}
+      <input type="text" id="{{ q.key }}" name="{{ q.key }}" dir="auto" maxlength="2000"
+             value="{{ (given or {}).get(q.key, '') }}" {% if q.required %}data-required="1" required{% endif %}>
+    </div>
+    {% endfor %}
+  </div>
+  {% endfor %}
+  <p><button type="submit">Save profile</button> <a class="button secondary" href="/app">Cancel</a></p>
+</form>
+<script>
+  // The same rules as marketing/core/intake.py When: words = "mentions one of", none = "not no".
+  var NO = ["", "no", "n", "none"];
+  function update() {
+    document.querySelectorAll(".q[data-when-key]").forEach(function (q) {
+      var answer = (document.getElementById(q.dataset.whenKey).value || "").trim().toLowerCase();
+      var words = q.dataset.whenWords ? q.dataset.whenWords.split("|") : [];
+      var show = words.length ? words.some(function (w) { return answer.indexOf(w) >= 0; })
+                              : NO.indexOf(answer) < 0;
+      q.style.display = show ? "" : "none";
+      var input = q.querySelector("input");
+      input.required = show && input.dataset.required === "1";
+    });
+  }
+  document.getElementById("intake").addEventListener("input", update);
+  update();
+</script>
+{% endblock %}

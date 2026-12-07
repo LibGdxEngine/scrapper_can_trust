@@ -4,12 +4,12 @@ The client's brand profile is added to each prompt when the agent is built
 (see agent.py), so it is not part of these constants.
 """
 
-from marketing.core.prompt_parts import TODAY
+from marketing.core.prompt_parts import TODAY_LINE
 
 # Tags stay in English in every content language, so they are easy to search
 # for and impossible to publish by accident without noticing.
 CONTENT_MARKERS = f"""
-Today's date is {TODAY}.
+{TODAY_LINE}
 
 Markers (always in English, whatever the content language). They are notes to
 the client and must be easy to spot in a draft:

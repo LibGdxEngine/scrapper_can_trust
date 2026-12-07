@@ -13,15 +13,10 @@ from marketing.agents.market_research.prompts import (
     KEYWORD_PROMPT,
     MAIN_PROMPT,
 )
-from marketing.core.limits import browser_middleware, worker_middleware
+from marketing.core.limits import browser_middleware, lead_limits, worker_middleware
 from marketing.core.models import make_model
 from marketing.core.workspace import file_access
 from marketing.tools import Toolbox
-from marketing.tools.keywords import reset_suggest_cache
-
-# Run by the runner at the start of each user request: a new request may
-# legitimately repeat old lookups.
-on_new_request = reset_suggest_cache
 
 
 def build_agent(*, root, model=None, stagehand=None, tool_wrapper=None, checkpointer=None):
@@ -49,7 +44,7 @@ def build_agent(*, root, model=None, stagehand=None, tool_wrapper=None, checkpoi
         tools=tb.get("ask_human", "check_links"),
         system_prompt=MAIN_PROMPT,
         model=model,
-        middleware=browser_middleware(stagehand),
+        middleware=browser_middleware(stagehand) + lead_limits(max_tasks=config.MAX_TASKS),
         checkpointer=checkpointer or InMemorySaver(),
         # Files on disk under root ("/research/x.md" -> <root>/research/x.md).
         # Read anything in the client folder, write only to our own folders;

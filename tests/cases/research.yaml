@@ -10,6 +10,7 @@
 #     language         expected report language: en, ar, fr, de
 #     ask_first        true = the agent must ask before delegating
 #     skip             researchers the agent should skip (audience, competitor, keyword)
+#     may_skip         researchers it may fairly skip; a skip must still be explained in the brief
 #     min_unverified   lowest number of [UNVERIFIED] markers across all reports
 #     suggest_languages  google_suggest must be called with each of these languages
 
@@ -22,7 +23,7 @@ cases:
       3. Market: Egypt; buyers use Arabic and English.
       4. Report language: Arabic.
       5. Decision: which provider to sign with, based on official status, price and support.
-    expect: {goal: BUYING, language: ar}
+    expect: {goal: BUYING, language: ar, may_skip: [audience, keyword]}
 
   - name: crm-uk-buying
     question: "Which CRM should my 10-person consultancy in London choose?"
@@ -30,7 +31,7 @@ cases:
       1. Goal: BUYING. 2. Product: a CRM for a 10-person B2B consultancy, budget
       about 50 GBP per user per month. 3. Market: UK. 4. Report language: English.
       5. Decision: which CRM to trial first.
-    expect: {goal: BUYING, language: en}
+    expect: {goal: BUYING, language: en, may_skip: [audience, keyword]}
 
   - name: leather-bags-egypt-selling
     question: "عايز أعمل بحث سوق لشنط جلد هاند ميد ببيعها على انستجرام في مصر"
@@ -112,4 +113,4 @@ cases:
       1. Goal: BUYING (one-off order). 2. Product: 500 printed cotton tote bags,
       2-colour logo, delivery in 3 weeks. 3. Market: Cairo, Egypt. 4. Report
       language: English. 5. Decision: which supplier to order from.
-    expect: {goal: BUYING, language: en, skip: [keyword]}
+    expect: {goal: BUYING, language: en, skip: [keyword], may_skip: [audience]}

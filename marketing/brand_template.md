@@ -1,13 +1,26 @@
 # Brand profile
 
-Copy this file to your client folder as `brand.md` and fill in each section.
-Leave a section empty if you do not know it yet; the agents will mark what is missing.
+Easiest: run `python run.py --intake --client <name>`, which asks the questions
+and writes `clients/<name>/brand.md`. Or copy this file there as `brand.md` and
+fill it in by hand. Leave a section empty if you do not know it yet; the agents
+will mark what is missing.
 
 ## Business and offer
 What you sell, to whom, at what price, and what makes it different.
 
 ## Audience
 Who buys, what they need, and what holds them back.
+
+## Market
+Country or region, city if you are local, the languages customers use, and
+whether your field is regulated (and the rules on claims if it is).
+
+## Competitors
+Three to five competitors you know, with links, and who you lose customers to.
+
+## Goals
+Your main goal and how you measure it, budget and timeframe, and what you want
+from the agents (research, content, or both; which channels).
 
 ## Voice and tone
 How you sound, in three or four adjectives, with a short example sentence if you have one.

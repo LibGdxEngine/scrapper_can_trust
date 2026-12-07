@@ -5,6 +5,7 @@ import importlib
 AGENTS = {
     "research": "marketing.agents.market_research",
     "content": "marketing.agents.content",
+    "ads": "marketing.agents.ads",
 }
 
 

@@ -7,7 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from marketing.agents.content import config
 from marketing.agents.content.prompts import EDITOR_PROMPT, LEAD_PROMPT, WRITER_PROMPT
-from marketing.core.limits import task_limits
+from marketing.core.limits import lead_limits, task_limits
 from marketing.core.models import make_model
 from marketing.core.prompt_parts import brand_block
 from marketing.core.workspace import file_access, read_brand
@@ -36,6 +36,7 @@ def build_agent(*, root, model=None, stagehand=None, tool_wrapper=None, checkpoi
         tools=tb.get("ask_human", "check_links"),
         system_prompt=LEAD_PROMPT + brand,
         model=model,
+        middleware=lead_limits(max_tasks=config.MAX_TASKS),
         checkpointer=checkpointer or InMemorySaver(),
         # Files on disk under root ("/content/x.md" -> <root>/content/x.md).
         # Read anything in the client folder (brand.md, research), write only

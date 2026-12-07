@@ -16,6 +16,11 @@ from langchain_core.tools import BaseTool, StructuredTool
 CACHED_TOOLS = {"tavily_search", "tavily_extract"}  # paid; google_suggest is free
 
 
+def _is_error(result) -> bool:
+    """True for a failed call. langchain_tavily returns {"error": ...} instead of raising."""
+    return isinstance(result, dict) and "error" in result
+
+
 class ToolCache:
     def __init__(self, cache_dir: Path, refresh: bool = False):
         self.dir = Path(cache_dir)
@@ -33,14 +38,21 @@ class ToolCache:
         if tool.name not in CACHED_TOOLS:
             return tool
 
+        # The tool's own settings change its answer, so they are part of the key:
+        # a 3-result search must not be served a cached 5-result one.
+        settings = {k: getattr(tool, k) for k in ("max_results", "extract_depth")
+                    if getattr(tool, k, None) is not None}
+
         async def acall(**kwargs):
             args = {k: v for k, v in kwargs.items() if v is not None}
-            path = self._path(tool.name, args)
+            path = self._path(tool.name, {**args, "_settings": settings} if settings else args)
             if path.exists() and not self.refresh:
                 self.hits += 1
                 return json.loads(path.read_text(encoding="utf-8"))
             self.misses += 1
             result = await tool.ainvoke(args)
+            if _is_error(result):
+                return result  # e.g. out of credits: a later run must try again
             try:
                 path.write_text(json.dumps(result, ensure_ascii=False, default=str),
                                 encoding="utf-8")

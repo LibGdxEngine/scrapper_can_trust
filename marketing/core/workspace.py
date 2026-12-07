@@ -1,5 +1,6 @@
 """A client's folder: what an agent sees as "/"."""
 
+import contextlib
 import os
 import re
 import shutil
@@ -30,6 +31,31 @@ OFFLOAD_FOLDERS = ("large_tool_results", "conversation_history")
 LONG_PATH_PREFIX = "\\\\?\\"  # Windows' \\?\ prefix, e.g. \\?\C:\clients\acme
 
 
+class RunLocked(RuntimeError):
+    """The same agent is already running for this client."""
+
+
+def _lock_file(handle) -> None:
+    """Take a non-blocking exclusive lock on byte 0 of `handle`; OSError if taken."""
+    handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_file(handle) -> None:
+    handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 class Workspace:
     """The folder of one client. Agents never see another client's folder."""
 
@@ -50,6 +76,37 @@ class Workspace:
         """Create the client folder and its downloads folder."""
         self.downloads.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def browser_profile(self) -> Path:
+        """This client's Chrome profile folder, outside root (it holds cookies)."""
+        if settings.BROWSER_PROFILE == "shared":
+            return settings.PROFILE_DIR
+        return settings.CLIENT_PROFILES_DIR / self.client
+
+    @contextlib.contextmanager
+    def run_lock(self, agent_name: str):
+        """Hold the lock for running `agent_name` on this client; RunLocked if taken.
+
+        Two runs of one agent for one client would write the same report files
+        (and launch the same Chrome profile). The OS lock is released when the
+        process ends, even after a crash, so a stale lock file never blocks.
+        """
+        self.root.mkdir(parents=True, exist_ok=True)
+        # A dot-name: the agents' write rules refuse it, so they cannot touch it.
+        handle = open(self.root / f".run-{agent_name}.lock", "a+")  # noqa: SIM115
+        try:
+            try:
+                _lock_file(handle)
+            except OSError:
+                raise RunLocked(f"{agent_name} is already running for client "
+                                f"{self.client!r}. Wait for it to finish.") from None
+            try:
+                yield
+            finally:
+                _unlock_file(handle)
+        finally:
+            handle.close()
+
     def archive(self, folder: str) -> Path | None:
         """Move root/<folder> to root/archive/<timestamp>/<folder>; return the new path.
 
@@ -62,6 +119,10 @@ class Workspace:
             return None
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
         target = self.root / "archive" / stamp / folder
+        n = 1
+        while target.exists():  # two archives in the same second: never nest them
+            n += 1
+            target = self.root / "archive" / f"{stamp}-{n}" / folder
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(source), str(target))
         return target

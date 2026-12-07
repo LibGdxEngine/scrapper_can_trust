@@ -1,6 +1,7 @@
 """Offline tests of how the agent is put together (no model or browser calls)."""
 
 import asyncio
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from marketing.agents.market_research import agent as ra
 from marketing.agents.market_research import prompts
 from marketing.core import registry
-from marketing.core.prompt_parts import TODAY
+from marketing.core.prompt_parts import TODAY_LINE
 from marketing.core.workspace import Workspace, WriteOnlyBackend, file_access, write_only_to
 from marketing.tools import Toolbox
 
@@ -61,7 +62,7 @@ def test_researchers_get_the_right_tools(captured, tmp_path):
 
 def test_without_browser_there_is_no_browser_middleware(captured, tmp_path):
     ra.build_agent(model=FakeModel(messages=iter([])), root=tmp_path, stagehand=None)
-    assert captured["middleware"] == []
+    assert "StagehandMiddleware" not in middleware_types(captured)
     for spec in captured["subagents"]:
         kinds = middleware_types(spec)
         assert "StagehandMiddleware" not in kinds
@@ -93,9 +94,22 @@ def test_build_agent_compiles_for_real(tmp_path):
 
 def test_prompts_have_no_topic_specific_language():
     text = prompts.MAIN_PROMPT + prompts.AUDIENCE_PROMPT + prompts.COMPETITOR_PROMPT + prompts.KEYWORD_PROMPT
+    # The "never translate a marker" rule quotes the Arabic marker as a bad example;
+    # anywhere else it would be an old instruction.
+    text = re.sub(r"Never translate a marker\..*?other markers\.", "", text, flags=re.S)
     for word in ("WhatsApp", "Egypt", "غير مؤكد", "in Arabic"):
         assert word not in text
-    assert TODAY in prompts.COMPETITOR_PROMPT  # today's date reaches the researchers
+    assert TODAY_LINE in prompts.COMPETITOR_PROMPT  # the date is added at each call
+
+
+def test_prompts_forbid_translated_markers():
+    for prompt in (prompts.MAIN_PROMPT, prompts.AUDIENCE_PROMPT, prompts.KEYWORD_PROMPT):
+        assert "Never translate a marker" in prompt
+
+
+def test_brief_must_explain_skipped_researchers():
+    assert '"Researchers" section' in prompts.MAIN_PROMPT
+    assert "always name the file" in prompts.MAIN_PROMPT
 
 
 def test_archive_moves_old_reports(tmp_path):
@@ -464,3 +478,77 @@ def test_registry_loads_research_and_refuses_unknown():
     assert config.NAME == "research"
     with pytest.raises(KeyError, match="research"):
         registry.load("nope")
+
+
+def test_two_questions_at_once_are_both_answered():
+    """Two researchers may ask at the same time; a single plain answer used to crash."""
+    from langgraph.types import Command
+    from marketing.core.runner import answer_interrupts
+    from marketing.tools.human import ask_human
+
+    two = AIMessage(content="", tool_calls=[
+        {"name": "ask_human", "args": {"question": "Q1"}, "id": "a"},
+        {"name": "ask_human", "args": {"question": "Q2"}, "id": "b"}])
+    agent = create_agent(FakeModel(messages=iter([two, AIMessage(content="done")])), [ask_human],
+                         checkpointer=InMemorySaver())
+    cfg = {"configurable": {"thread_id": "t"}}
+
+    async def ask(question, n, total):
+        assert total == 2
+        return f"answer to {question}"
+
+    async def go():
+        first = await agent.ainvoke({"messages": [{"role": "user", "content": "hi"}]}, cfg)
+        assert len(first["__interrupt__"]) == 2
+        resume = await answer_interrupts(first["__interrupt__"], ask)
+        assert isinstance(resume, Command)
+        return await agent.ainvoke(resume, cfg)
+
+    result = asyncio.run(go())
+    answers = sorted(m.content for m in result["messages"] if m.type == "tool")
+    assert answers == ["answer to Q1", "answer to Q2"]
+    assert result["messages"][-1].content == "done"
+
+
+# --- browser profile and run lock -------------------------------------------
+
+def test_browser_profile_is_per_client_and_outside_root(tmp_path, monkeypatch):
+    from marketing.core import settings
+    monkeypatch.setattr(settings, "CLIENT_PROFILES_DIR", tmp_path / "profiles")
+    monkeypatch.setattr(settings, "BROWSER_PROFILE", "per-client")
+    a, b = Workspace("a", clients_dir=tmp_path), Workspace("b", clients_dir=tmp_path)
+    assert a.browser_profile != b.browser_profile
+    for ws in (a, b):
+        # The agent can read everything under root, so cookies must not be there.
+        assert not ws.browser_profile.is_relative_to(ws.root)
+    monkeypatch.setattr(settings, "BROWSER_PROFILE", "shared")
+    assert a.browser_profile == b.browser_profile == settings.PROFILE_DIR
+
+
+def test_run_lock_refuses_a_second_run_of_the_same_agent(tmp_path):
+    from marketing.core.workspace import RunLocked
+    ws = Workspace("acme", clients_dir=tmp_path)
+    with ws.run_lock("research"):
+        with pytest.raises(RunLocked, match="already running"):
+            with ws.run_lock("research"):
+                pass
+        with ws.run_lock("content"):  # another agent writes other folders: allowed
+            pass
+    with ws.run_lock("research"):  # released after the first run ends
+        pass
+
+
+def test_run_lock_holds_across_processes(tmp_path):
+    """A second python process (a second user) cannot take a held lock."""
+    ws = Workspace("acme", clients_dir=tmp_path)
+    code = ("import sys; sys.path.insert(0, sys.argv[1]);"
+            "from marketing.core.workspace import Workspace, RunLocked;"
+            "ws = Workspace('acme', clients_dir=sys.argv[2])\n"
+            "try:\n    with ws.run_lock('research'): print('got')\n"
+            "except RunLocked: print('locked')")
+    args = [sys.executable, "-c", code, str(Path(__file__).resolve().parent.parent), str(tmp_path)]
+    with ws.run_lock("research"):
+        held = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    free = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    assert held.stdout.strip() == "locked", held.stderr
+    assert free.stdout.strip() == "got", free.stderr

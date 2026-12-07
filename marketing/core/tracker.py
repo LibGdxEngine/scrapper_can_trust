@@ -4,9 +4,11 @@ Pass an instance in the run config: {"callbacks": [tracker]}. Callbacks in the
 config propagate to deepagents subagents, so their steps and costs are counted too.
 """
 
+import math
+import os
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -24,6 +26,30 @@ PRICES = {
 }
 
 MAX_PREVIEW = 160
+
+# Tavily bills in credits. search: 1 (basic) or 2 (advanced); extract: 1 (basic)
+# or 2 (advanced) per 5 URLs. Pay-as-you-go price per credit; check
+# https://docs.tavily.com/documentation/api-credits if it changes.
+TAVILY_USD_PER_CREDIT = float(os.getenv("TAVILY_USD_PER_CREDIT", "0.008"))
+WEB_TOOLS = {"tavily_search", "tavily_extract"}
+
+
+def tavily_credits(name: str, inputs: dict) -> int:
+    """Estimated Tavily credits for one successful call."""
+    if name == "tavily_search":
+        return 2 if inputs.get("search_depth") == "advanced" else 1
+    depth = inputs.get("extract_depth") or os.getenv("TAVILY_EXTRACT_DEPTH", "advanced")
+    urls = inputs.get("urls") or []
+    batches = max(1, math.ceil(len(urls if isinstance(urls, list) else [urls]) / 5))
+    return batches * (2 if depth == "advanced" else 1)
+
+
+def _is_error_output(content) -> bool:
+    """langchain_tavily returns {"error": ...} instead of raising."""
+    if isinstance(content, dict):
+        return "error" in content
+    text = str(content).lstrip()
+    return text.startswith(("{'error'", '{"error"'))
 
 
 def _short(value: Any, limit: int = MAX_PREVIEW) -> str:
@@ -46,7 +72,17 @@ class RunTracker(BaseCallbackHandler):
 
     run_inline = True  # keep log lines in order
 
-    def __init__(self) -> None:
+    def __init__(self, tavily_usd_per_credit: float | None = None) -> None:
+        """tavily_usd_per_credit: None = TAVILY_USD_PER_CREDIT; 0 = do not price
+        Tavily (tests serve most calls from a disk cache, which costs nothing)."""
+        self.tavily_usd_per_credit = (TAVILY_USD_PER_CREDIT if tavily_usd_per_credit is None
+                                      else tavily_usd_per_credit)
+        self.tavily_credits = 0
+        self.tool_calls: Counter[str] = Counter()
+        self.tool_failures: Counter[str] = Counter()
+        self.web_failure_streak = 0  # web tool failures in a row, across all agents
+        self.last_web_error = ""
+        self._tool_call: dict[Any, tuple[str, dict]] = {}
         self._lock = threading.Lock()
         self._agent_by_run: dict[Any, str] = {}
         self._tool_start: dict[Any, float] = {}
@@ -144,6 +180,7 @@ class RunTracker(BaseCallbackHandler):
         self._agent_by_run[run_id] = agent
         self._tool_start[run_id] = time.time()
         name = (serialized or {}).get("name") or kwargs.get("name") or "tool"
+        self._tool_call[run_id] = (name, inputs if isinstance(inputs, dict) else {})
         args = inputs if inputs is not None else input_str
         if name == "task" and isinstance(inputs, dict):
             self._log(agent, f"delegating to {inputs.get('subagent_type')}: "
@@ -155,18 +192,56 @@ class RunTracker(BaseCallbackHandler):
         agent = self._agent_by_run.pop(run_id, "?")
         took = time.time() - self._tool_start.pop(run_id, time.time())
         content = getattr(output, "content", output)
+        name, inputs = self._tool_call.pop(run_id, ("tool", {}))
+        if _is_error_output(content):
+            self._record_failure(name, content)
+        else:
+            self._record_success(name, inputs)
         self._log(agent, f"tool done in {took:.1f}s: {_short(content, 120)}")
 
     def on_tool_error(self, error, *, run_id, **kwargs):
         agent = self._agent_by_run.pop(run_id, "?")
         self._tool_start.pop(run_id, None)
         # GraphInterrupt (ask_human) surfaces here; it is a pause, not a failure.
+        name, _ = self._tool_call.pop(run_id, ("tool", {}))
         if type(error).__name__ == "GraphInterrupt":
             self._log(agent, "paused: waiting for human")
         else:
+            self._record_failure(name, error)
             self._log(agent, f"TOOL ERROR: {_short(error)}")
 
+    def _record_success(self, name: str, inputs: dict) -> None:
+        with self._lock:
+            self.tool_calls[name] += 1
+            if name in WEB_TOOLS:
+                self.web_failure_streak = 0
+                self.tavily_credits += tavily_credits(name, inputs)
+
+    def _record_failure(self, name: str, error) -> None:
+        with self._lock:
+            self.tool_calls[name] += 1
+            self.tool_failures[name] += 1
+            if name in WEB_TOOLS:
+                self.web_failure_streak += 1
+                self.last_web_error = _short(error, 200)
+
     # ---- summary ---------------------------------------------------------
+
+    def model_cost(self) -> float:
+        with self._lock:
+            return sum(u["cost"] for u in self.usage.values())
+
+    def tavily_cost(self) -> float:
+        return self.tavily_credits * self.tavily_usd_per_credit
+
+    def total_cost(self) -> float:
+        """Estimated spend so far, models plus Tavily, in USD (the budget checks this)."""
+        return self.model_cost() + self.tavily_cost()
+
+    def failure_lines(self) -> list[str]:
+        """One line per tool that failed during the request, e.g. for the summary."""
+        return [f"{name}: failed {self.tool_failures[name]} of {self.tool_calls[name]} calls"
+                for name in sorted(self.tool_failures)]
 
     def summary(self) -> str:
         lines = ["", "=" * 78, f"Run cost summary  ({time.time() - self.started:.0f}s, {self.step} steps)",
@@ -179,10 +254,15 @@ class RunTracker(BaseCallbackHandler):
                 f"{model:<22}{u['calls']:>6}{u['input']:>10}{u['cache_read']:>10}"
                 f"{u['cache_write_5m'] + u['cache_write_1h']:>10}{u['output']:>10}{u['cost']:>10.4f}"
             )
+        tavily = self.tavily_cost()
+        lines.append(f"{'tavily (' + str(self.tavily_credits) + ' credits)':<68}{tavily:>10.4f}")
         lines.append("-" * 78)
-        lines.append(f"{'TOTAL':<68}{total:>10.4f}")
+        lines.append(f"{'TOTAL':<68}{total + tavily:>10.4f}")
         if self.unpriced:
             lines.append(f"No price for: {', '.join(sorted(self.unpriced))} (counted as $0; add to PRICES)")
-        lines.append("Costs are estimates from token counts at list prices. Tavily/Browserbase not included.")
+        lines.append("Estimates: models from token counts at list prices, Tavily from credits "
+                     f"at ${self.tavily_usd_per_credit}/credit. Browser time not included.")
+        if failures := self.failure_lines():
+            lines.append("TOOL PROBLEMS (results may be thinner): " + "; ".join(failures))
         lines.append("=" * 78)
         return "\n".join(lines)

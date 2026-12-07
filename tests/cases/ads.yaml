@@ -1,0 +1,49 @@
+# Test cases for the ads agent.
+# These run WITHOUT a browser (run_cases.py ignores --browser for this agent:
+# a browser run would build campaigns in whatever ad accounts the Chrome
+# profile is signed in to). So they test the lead and the campaign-planner:
+# research files in, /ads/plan.md out. The browser half (operators, verifier,
+# launch gate) is covered offline in tests/test_ads_wiring.py.
+#
+# Fields:
+#   question         what the user types
+#   intake_answers   reply to the agent's first clarifying question
+#   fixture          optional: tests/fixtures/<name>/ is copied into the case's
+#                    folder before the run (its research/ and brand.md)
+#   expect:
+#     platforms        platform keys that must each have a section in plan.md
+#     not_platforms    platform keys that must have no section
+#     budget           text that must appear in plan.md (the figure the human gave)
+#     ask_first        true = the agent must ask before delegating
+#     min_open_points  lowest number of [NEEDS INPUT / [UNVERIFIED] / [ASSUMPTION]
+#                      markers in plan.md
+
+cases:
+  - name: coffee-de-meta-and-google
+    fixture: coffee-germany
+    question: >-
+      Set up ads for the waiting list of our coffee subscription, on Meta and
+      Google, from the research.
+    intake_answers: >-
+      1. Platforms: Meta and Google only. 2. Ad accounts: Meta "Roestpost DE"
+      (act 1122334455), running as the Instagram profile @roestpost; Google Ads
+      account 123-456-7890. 3. Objective: leads, sign-ups to the waiting list.
+      4. Budget: EUR 600 in total, split as the research suggests. 5. Dates:
+      2027-01-11 to 2027-01-31. 6. Destination: https://roestpost.example/warteliste ;
+      no pixel or conversion event yet. 7. Limits: no prices in the ads; none of
+      the special categories apply. Language of the ads: German, informal "du".
+      We have no images or videos yet.
+    expect: {platforms: [meta, google], not_platforms: [tiktok, linkedin],
+             budget: "600", ask_first: true, min_open_points: 1}
+
+  - name: no-research
+    question: "Run some TikTok ads for my shop."
+    intake_answers: >-
+      I run a small bicycle repair shop in Leeds, UK. Customers are commuters
+      and families. 1. Platform: TikTok only. 2. Ad account: "Leeds Bike Fix"
+      (ID 7001234567), identity @leedsbikefix. 3. Objective: traffic to the
+      booking page. 4. Budget: GBP 10 per day. 5. Dates: 2027-03-01 to
+      2027-03-14. 6. Destination: https://leedsbikefix.example/book ; no pixel.
+      7. Limits: none; no special category. Ads in English. No videos yet.
+    expect: {platforms: [tiktok], not_platforms: [meta, google],
+             budget: "10", ask_first: true, min_open_points: 2}

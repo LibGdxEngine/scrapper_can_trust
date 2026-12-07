@@ -6,6 +6,7 @@ Cheap by default: Haiku 5.5, no browser, Tavily results cached on disk.
     python tests/run_cases.py --cases coffee-germany-exploring,vague-request
     python tests/run_cases.py --model claude-sonnet-5-5 --browser   # gold run
     python tests/run_cases.py --agent content         # the content agent's cases
+    python tests/run_cases.py --agent ads             # the ads agent's plan-only cases
     python tests/run_cases.py --list [--agent content]
 
 Cases live in tests/cases/<agent>.yaml. A case with `fixture: <name>` starts
@@ -18,6 +19,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import sys
 import time
@@ -33,16 +35,18 @@ import yaml  # noqa: E402
 from langgraph.types import Command  # noqa: E402
 
 import checks  # noqa: E402
+import checks_ads  # noqa: E402
 import checks_content  # noqa: E402
 from marketing.core import registry  # noqa: E402
 from marketing.core.models import make_model  # noqa: E402
-from marketing.core.runner import open_browser  # noqa: E402
+from marketing.core.runner import answer_interrupts, open_browser  # noqa: E402
 from marketing.core.tracker import RunTracker  # noqa: E402
 from tool_cache import ToolCache  # noqa: E402
 
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
-CHECKS = {"research": checks.run_checks, "content": checks_content.run_checks}
+CHECKS = {"research": checks.run_checks, "content": checks_content.run_checks,
+          "ads": checks_ads.run_checks}
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 CACHE_DIR = Path(__file__).resolve().parent / ".tool_cache"
 WALL_WORDS = ("captcha", "robot", "log in", "login", "sign in", "تسجيل", "wall")
@@ -54,7 +58,7 @@ class RecordingTracker(RunTracker):
     """RunTracker that also keeps a list of tool calls for the checks."""
 
     def __init__(self):
-        super().__init__()
+        super().__init__(tavily_usd_per_credit=0)
         self.events: list[dict] = []
         self._names: dict = {}
 
@@ -93,6 +97,11 @@ def browser_choice(requested: bool, config) -> tuple[bool, str]:
     """
     if requested and not config.HAS_BROWSER:
         return False, f"--browser ignored: the {config.NAME} agent has no browser."
+    # The ads agent's browser works in real ad accounts (whatever the Chrome
+    # profile is signed in to); a scripted case must never get there.
+    if requested and not getattr(config, "BROWSER_IN_CASE_RUNS", True):
+        return False, (f"--browser ignored: the {config.NAME} agent's cases run without a "
+                       "browser.")
     return requested, ""
 
 
@@ -108,6 +117,8 @@ async def run_case(case: dict, out_dir: Path, model_name: str, stagehand, cache:
         shutil.copytree(FIXTURES_DIR / case["fixture"], out_dir, dirs_exist_ok=True)
     if hasattr(agent_module, "on_new_request"):
         agent_module.on_new_request()
+    # Tavily is not priced here: most calls come from the disk cache and cost
+    # nothing (paid calls are counted by the cache: "Tavily cache: N paid calls").
     tracker = RecordingTracker()
     agent = agent_module.build_agent(root=out_dir, model=make_model(model_name),
                                      stagehand=stagehand, tool_wrapper=cache.wrap)
@@ -132,14 +143,20 @@ async def run_case(case: dict, out_dir: Path, model_name: str, stagehand, cache:
                 retried, pending = True, None
                 continue
             if "__interrupt__" in result:
-                question = str(result["__interrupt__"][0].value)
                 if asked >= MAX_INTERRUPTS:
                     error = "too many questions to the human"
                     break
-                answer = answer_for(question, case, asked)
-                print(f"\nAgent needs you: {question}\n[auto-reply] {answer}")
-                asked += 1
-                pending = Command(resume=answer)
+
+                async def scripted(question, n, total):
+                    nonlocal asked
+                    answer = answer_for(question, case, asked)
+                    label = f" ({n} of {total})" if total > 1 else ""
+                    print(f"\nAgent needs you{label}: {question}\n[auto-reply] {answer}")
+                    asked += 1
+                    return answer
+
+                # Same helper as interactive runs: answers every pending question.
+                pending = await answer_interrupts(result["__interrupt__"], scripted)
                 continue
             print("\n" + result["messages"][-1].text)
             break
@@ -184,6 +201,9 @@ async def main():
     parser.add_argument("--model", default="claude-haiku-5-5")
     parser.add_argument("--browser", action="store_true", help="use a real Chrome (slow, costly)")
     parser.add_argument("--refresh-cache", action="store_true", help="ignore cached Tavily results")
+    parser.add_argument("--full-tavily", action="store_true",
+                        help="use the agent's real Tavily settings (5 results, advanced "
+                             "extraction) instead of the cheaper test settings")
     parser.add_argument("--list", action="store_true", help="list case names and exit")
     parser.add_argument("--agent", default="research", choices=sorted(CHECKS),
                         help="which agent's cases to run (default: research)")
@@ -206,6 +226,14 @@ async def main():
     args.browser, note = browser_choice(args.browser, config)
     if note:
         print(note)
+    # Cheap runs spend fewer Tavily credits: 3 results per search and basic
+    # extraction. A gold run (--browser) or --full-tavily keeps the agent's
+    # real settings. Values already set in the environment always win.
+    if not (args.browser or args.full_tavily):
+        os.environ.setdefault("TAVILY_MAX_RESULTS", "3")
+        os.environ.setdefault("TAVILY_EXTRACT_DEPTH", "basic")
+    print(f"Tavily: {os.getenv('TAVILY_MAX_RESULTS', '5')} results per search, "
+          f"{os.getenv('TAVILY_EXTRACT_DEPTH', 'advanced')} extraction")
 
     results = []
     try:

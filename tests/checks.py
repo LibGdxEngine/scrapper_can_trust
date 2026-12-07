@@ -10,7 +10,9 @@ from pathlib import Path
 
 REPORTS = {"audience": "audience.md", "competitor": "competitors.md", "keyword": "keywords.md"}
 REQUEST_FIELDS = ["goal", "product", "market", "report language", "decision"]
-OLD_MARKERS = ["غير مؤكد", "تاريخ غير معروف"]  # replaced by English tags
+# A translated marker: "غير مؤكد(ة)" or "تاريخ غير معروف" used as a tag, i.e. in
+# brackets or parentheses. The same words in a normal sentence are fine.
+OLD_MARKER_RE = re.compile(r"[\(\[]\s*(?:غير مؤكدة?|تاريخ غير معروف)\s*[\)\]]")
 MAX_REPORT_LINES = 170  # prompt asks for ~150
 MAX_BRIEF_LINES = 140   # prompt asks for ~120
 STOPWORDS = {
@@ -56,6 +58,7 @@ def run_checks(case: dict, out_dir: Path, events: list[dict]) -> list[tuple[str,
         "missing: " + ", ".join(missing) if missing else "")
 
     goals = [g.upper() for g in _as_list(expect.get("goal"))]
+    found: list[str] = []
     if goals:
         # Read the "Goal:" line only; other lines may mention other goals
         # (e.g. "the user is not yet selling").
@@ -76,14 +79,21 @@ def run_checks(case: dict, out_dir: Path, events: list[dict]) -> list[tuple[str,
                         "" if asked else "did not ask (request may have been clear)"))
 
     # --- which reports exist ---------------------------------------------
+    # skip: the agent should skip it. may_skip: skipping is a fair call either way.
     skip = set(_as_list(expect.get("skip")))
+    may_skip = set(_as_list(expect.get("may_skip"))) | skip
+    brief = research / "brief.md"
+    brief_raw = brief.read_text(encoding="utf-8") if brief.exists() else ""
     for role, filename in REPORTS.items():
         exists = (research / filename).exists()
         if role in skip:
             add(f"{role} skipped", not exists, "report written although expected to skip", warn=True)
-        else:
+        elif role not in may_skip:
             add(f"{filename} exists", exists)
-    brief = research / "brief.md"
+        if not exists:
+            # Every skip needs a reason in the brief, naming the file (any language).
+            add(f"{filename} skip explained", filename in brief_raw,
+                "brief does not name the skipped file")
     add("brief.md exists", brief.exists())
 
     reports = [p for p in research.glob("*.md") if p.name != "request.md"]
@@ -106,7 +116,7 @@ def run_checks(case: dict, out_dir: Path, events: list[dict]) -> list[tuple[str,
     add("length limits", not too_long, ", ".join(too_long), warn=True)
 
     # --- markers ---------------------------------------------------------
-    old = [n for n, t in texts.items() if any(m in t for m in OLD_MARKERS)]
+    old = [n for n, t in texts.items() if OLD_MARKER_RE.search(t)]
     add("English markers only", not old, "old Arabic markers in: " + ", ".join(old) if old else "")
     unverified = sum(t.count("[UNVERIFIED]") for t in texts.values())
     if "min_unverified" in expect:
@@ -119,7 +129,8 @@ def run_checks(case: dict, out_dir: Path, events: list[dict]) -> list[tuple[str,
                   if re.search(r"\b\w+\.md\b", l) and re.search(r"\d+", l)
                   and re.search(r"link|رابط|روابط|lien|Link", l, re.I)]
     add("brief has link-check results", bool(link_lines))
-    if "EXPLORING" in goals and lang == "en":
+    # Use the goal the agent chose, not every goal the case accepts.
+    if found[:1] == ["EXPLORING"] and lang == "en":
         add("brief has go / no-go", bool(re.search(r"no[- ]go|go\s*/\s*no", brief_text, re.I)))
 
     # --- tool use from the run's events ---------------------------------
@@ -131,6 +142,14 @@ def run_checks(case: dict, out_dir: Path, events: list[dict]) -> list[tuple[str,
     add("check_links ran on every report", not unchecked, "missing: " + ", ".join(unchecked))
 
     outputs = [str(e.get("output", "")) for e in events if e["type"] == "tool_end"]
+    # Research written without working web search is not a pass, e.g. when the
+    # Tavily key runs out of credits (every call returns "Error 432").
+    web = [str(e.get("output", "")) for e in events if e["type"] == "tool_end"
+           and e["name"] in ("tavily_search", "tavily_extract")]
+    failed = sum(o.lstrip().startswith("{'error'") or "Error 4" in o[:80] for o in web)
+    if web:
+        add("web search worked", failed <= len(web) / 2,
+            f"{failed} of {len(web)} Tavily calls failed (out of credits?)")
     repeats = sum(o.count("already looked up") for o in outputs)
     add("no repeated google_suggest lookups", repeats == 0, f"{repeats} repeats blocked", warn=True)
     limits = sum("limit exceeded" in o.lower() for o in outputs)
