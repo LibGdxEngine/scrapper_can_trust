@@ -9,6 +9,11 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent  # the project root
 CLIENTS_DIR = Path(os.getenv("MARKETING_CLIENTS_DIR", BASE_DIR / "clients"))
+# The one SQLite file of the project: the web app's users, sessions and runs,
+# and the goal store (core/store.py). The web app and the terminal both read
+# this constant, so `run.py goal ... --client user3` and the web account 3
+# see the same runs and records.
+DB_PATH = Path(os.getenv("MARKETING_WEB_DB", BASE_DIR / "web.db"))
 
 # Chrome profiles hold logins and cookies. They live OUTSIDE the client folders,
 # which the agents can read.

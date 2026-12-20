@@ -4,7 +4,6 @@ One file (MARKETING_WEB_DB, default <project>/web.db). Each call opens its own
 short connection, so it is safe from the server's threads and tasks.
 """
 
-import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -12,7 +11,7 @@ from pathlib import Path
 
 from marketing.core import settings
 
-DB_PATH = Path(os.getenv("MARKETING_WEB_DB", settings.BASE_DIR / "web.db"))
+DB_PATH = settings.DB_PATH
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
