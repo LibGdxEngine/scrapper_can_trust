@@ -16,6 +16,8 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 
 - **M5 Goal runner** (2026-12-20). `marketing/goals/runner.py`, `ledger.py`, `guard.py`, `agents.py`, `items.py`, `gate.py`, `export.py`, `marketing/tools/metering.py`. 90 tests, 20 mutation checks. Commit cbba8f3. Independently reviewed and approved; its four follow-up items are being fixed with M6.
 - **M8 Goal 1, find leads** (2026-12-20). `marketing/goals/definitions/find_leads.py`, `marketing/tools/leads.py`. 34 tests. Commit 3754b45. Two foundation seams it needs (runner `services`, spec `preflight`) and wider language detection are in progress; independent review after they land.
+- **M12 Goal 4, monthly content plan** (2026-12-20). `marketing/goals/definitions/content_plan.py`. 38 tests. Commit 37caf6a. Independent review pending (after the output-order and language-criterion fixes land).
+- **Language detection widened** (2026-12-20). Nine checkable languages. Commit fb1562f.
 - **Independent review of M0 to M4** (2026-12-20). All five approved. M3 and M4 were first rejected and fixed (commits 456ce7e, 749fc39, eca8122); M2's cost findings were fixed in 23e132b. Details in DECISIONS.md, "Review fixes after M1 to M4".
 
 ## In progress

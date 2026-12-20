@@ -131,6 +131,24 @@ Foundation defects found by this goal (the "goals are data" check), each fixed o
 - **A goal had no place for a configuration check before a run starts.** `find_leads` put "treg needs a token" into its inputs model, which made a configuration problem look like a bad form field. Being fixed with a `preflight` function on the goal spec.
 - **Language detection was too weak for real text:** the English stop-word list had 9 words, so a natural short sentence could be "cannot decide", and a profile in any language but Arabic, English, French or German could never end `done`. Being fixed in `marketing/core/text.py` (larger lists, five more languages). The rule that "cannot check" is not a pass stays.
 
+## M12 Goal 4, monthly content plan (2026-12-20)
+
+- **`posts_per_week` is the total across all channels**, which is how the count criterion counts; the form says so. Needed posts = posts per week times `ceil(days in month / 7)`, and never fewer than the number of channels.
+- **A month that has ended is refused; the current month and later ones are allowed.** A run paused past the end of its month is refused when continued.
+- **The run tells the agent the count and the first and last day** as computed input fields, so the model does not count days itself. They are not form fields and not part of the spec hash.
+- **Item key:** date, channel, an ASCII slug of the topic and six characters of a hash of the normalised topic, for example `2027-02-03-x-cold-brew-at-home-511f3e`. The hash keeps keys unique and ASCII for Arabic topics. Saving the same date, channel and topic again updates that post.
+- **Post formats per channel** (`channels.POST_FORMATS`) are a house rule, not figures read from a platform page.
+- **The agent gets `search` only.** An occasion with a date needs a source the agent actually read; without one it is marked `[UNVERIFIED]` with an open point. Religious and lunar-calendar dates are never stated from memory.
+- **Model role `writer`**: hooks and calls to action are copy customers read. Without `GOAL_MODEL_WRITER` it is the default goal model.
+- **Limits:** `max_steps = 120`, `budget_usd = 1.5`, `budget_step_usd = 1.5`, `max_rounds = 2`. A month at 3 posts a week on 2 channels is 15 items and about 24 model calls; estimated at about $0.50 (English) to $0.70 (Arabic) at the default model's price. The arithmetic is in a comment in the definition.
+- **No new criterion was needed.** Twelve criteria from the library check the stored plan.
+
+Foundation defects found by this goal, fixed outside the goal's own commit:
+
+- **Output order.** The run output and the CSV listed records in save order, and saves made in one model reply run in parallel, so a calendar could come out with dates out of order. Being fixed with an `order_by` on the item spec.
+- **`LanguageMatches` judged its fields as one text**, so one field in the wrong language could hide behind the others. Being fixed: a field that is clearly in another language fails the record; a field too short to judge does not.
+- **Two uses of one criterion in a goal had the same name in a report.** Being fixed with an optional label.
+
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
 ### treg.to
