@@ -10,10 +10,11 @@ and the Toolbox.
 Every callable in a spec (key rules, predicates, payload builders, criterion
 parameters) must be a plain module-level function: the spec hash names it by
 its qualified name, which a lambda or a nested function does not have in a
-stable, unique form.
+stable, unique form, and adds its source text so a changed body counts too.
 """
 
 import hashlib
+import inspect
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -36,6 +37,7 @@ STATUSES = ("ready", "spec_only")
 SCOPES = ("client", "run")
 DELIVER_KINDS = ("send", "publish")
 _KEY = re.compile(r"[a-z][a-z0-9_]*")
+DELETED = "deleted"  # the tombstone status of a deleted record
 
 
 class SpecError(ValueError):
@@ -85,7 +87,11 @@ class Select:
 
     goal / kind: the upstream goal and its item kind (must match `requires`).
     include_status: record statuses to take (empty: any); exclude_status: never
-        take these (deleted leads are never selected).
+        take these. "deleted" is always excluded: a deleted lead is a tombstone
+        kept only so it is never collected again (plan, "Lead data"). A Select
+        whose include_status names "deleted" is refused, and "deleted" is added
+        to exclude_status when a definition leaves it out, so every reader of
+        exclude_status (the runner's selection, the spec hash) sees it.
     predicate: predicate(record, inputs, lookup) -> bool, for relations such as
         "leads without a message on a requested channel".
     run_input: name of an input holding the upstream run id to select from
@@ -100,6 +106,14 @@ class Select:
     predicate: Callable[[Record, BaseModel, SelectionLookup], bool] | None = None
     run_input: str | None = None
     keys_input: str | None = None
+
+    def __post_init__(self) -> None:
+        if DELETED in self.include_status:
+            raise SpecError(f"Select of {self.goal!r}: include_status names {DELETED!r}; deleted records "
+                            "are tombstones and are never selected")
+        if DELETED not in self.exclude_status:
+            # frozen dataclass: the only way to normalise a field after __init__
+            object.__setattr__(self, "exclude_status", (*self.exclude_status, DELETED))
 
 
 @dataclass(frozen=True)
@@ -355,6 +369,23 @@ def validate_spec(spec: GoalSpec) -> None:
 _NOT_HASHED = frozenset({"title", "description", "todo"})
 
 
+def _function_source(fn: Any) -> str | None:
+    """The source text of `fn` with "\\n" line ends, or None when it cannot be read.
+
+    The qualified name alone would not notice a changed key rule or predicate,
+    so an unfinished run would resume under the new rule with records keyed by
+    the old one. Line ends are normalised so a checkout with CRLF and one with
+    LF hash the same. Only the function's own text counts, not the functions
+    it calls. None (a builtin, a partial, a function compiled from a string)
+    falls back to the qualified name, which is hashed next to it anyway.
+    """
+    try:
+        source = inspect.getsource(fn)
+    except (OSError, TypeError):
+        return None
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _canonical(value: Any) -> Any:
     """A JSON-able form of a spec part that is the same in every process."""
     if value is None or isinstance(value, (bool, int, str)):
@@ -384,14 +415,17 @@ def _canonical(value: Any) -> Any:
     if isinstance(value, PurePath):
         return value.as_posix()
     if callable(value):
-        return {"__function__": f"{getattr(value, '__module__', '')}.{getattr(value, '__qualname__', '')}"}
+        return {"__function__": f"{getattr(value, '__module__', '')}.{getattr(value, '__qualname__', '')}",
+                "source": _function_source(value)}
     raise TypeError(f"spec_hash cannot hash {type(value).__name__}: {value!r}")
 
 
 def spec_hash(spec: GoalSpec) -> str:
     """A sha256 of everything in the spec that affects a run: limits, tools,
     prompts, item schema, criteria and their parameters, approval points.
-    Functions count by qualified name. Title, description and todo are left
-    out. Stable across processes."""
+    Functions count by qualified name and by their source text (see
+    _function_source), so a changed body of a key rule, predicate or payload
+    function makes an unfinished run stale. Title, description and todo are
+    left out. Stable across processes and PYTHONHASHSEED values."""
     data = json.dumps(_canonical(spec), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(data.encode("utf-8")).hexdigest()

@@ -179,11 +179,38 @@ def _idna(label: str) -> str:
         return label
 
 
-def normalise_domain(url: str) -> str:
-    """The host of `url`: lower-case, no 'www.', no port or trailing dot, IDNA A-labels.
+# Leading labels that name the mobile edition of a site, not another site:
+# m.acme.com and acme.com are one business, so one lead key.
+_MOBILE_LABELS = ("m", "mobile")
+# Second-level labels of country suffixes (acme.com.eg): "m.com.eg" is not
+# acme's mobile host, so "com.eg" is never what remains after a fold.
+_SUFFIX_LABELS = frozenset({"com", "co", "net", "org", "gov", "edu", "ac", "biz", "info", "ltd", "plc"})
 
-    Accepts a bare host ("Example.com") as well as a URL. Returns "" when there
-    is no host.
+
+def _fold_mobile(host: str) -> str:
+    """'m.acme.com' -> 'acme.com', only when a registrable domain remains.
+
+    The label is dropped only when at least two labels remain and those two
+    are not a country suffix such as "com.eg" or "co.uk": "m.co" and
+    "m.com.eg" stay as they are, since "co" and "com.eg" name no site.
+    """
+    labels = host.split(".")
+    if labels[0] not in _MOBILE_LABELS:
+        return host
+    rest = labels[1:]
+    if len(rest) < 2 or (len(rest) == 2 and rest[0] in _SUFFIX_LABELS):
+        return host
+    return ".".join(rest)
+
+
+def normalise_domain(url: str) -> str:
+    """The host of `url`: lower-case, no 'www.', no mobile label ('m.', 'mobile.'),
+    no port or trailing dot, IDNA A-labels.
+
+    'www.' is dropped, then one mobile label when a registrable domain remains
+    after it (see _fold_mobile): 'm.acme.com' and 'acme.com' are one key, but
+    'm.co' stays 'm.co'. Accepts a bare host ("Example.com") as well as a URL.
+    Returns "" when there is no host.
     """
     url = url.strip()
     if not url:
@@ -197,7 +224,7 @@ def normalise_domain(url: str) -> str:
     host = unicodedata.normalize("NFKC", host).casefold().rstrip(".")
     if host.startswith("www."):
         host = host[4:]
-    return ".".join(_idna(label) for label in host.split(".") if label)
+    return _fold_mobile(".".join(_idna(label) for label in host.split(".") if label))
 
 
 _SLUG_RUN = re.compile(r"[^a-z0-9]+")

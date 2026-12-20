@@ -240,6 +240,28 @@ def test_tool_without_an_effect_is_refused():
         reg.register(agentic_spec())
 
 
+def test_ask_human_is_refused_for_the_lead_and_for_subagents():
+    with pytest.raises(SpecError, match=r"Goal 'toy_leads': tool 'ask_human' is listed by the lead; "
+                                        r"goals have no ask_human.*approval point"):
+        GoalRegistry().register(agentic_spec(tools=("search", "ask_human")))
+    sub = Subagent(name="checker", description="d", prompt="p", tools=("extract", "ask_human"))
+    with pytest.raises(SpecError, match=r"listed by subagent 'checker'.*cannot be resumed after a restart"):
+        GoalRegistry().register(agentic_spec(subagents=(sub,)))
+    assert "ask_human" in Toolbox.names()  # the old agents keep it; only goals are refused
+
+
+def test_deleted_records_are_never_selected():
+    with pytest.raises(SpecError, match="include_status names 'deleted'"):
+        Select(goal="toy_leads", kind="toy_lead", include_status=("new", "deleted"))
+    select = Select(goal="toy_leads", kind="toy_lead", exclude_status=("do_not_contact",))
+    assert select.exclude_status == ("do_not_contact", "deleted")
+    assert Select(goal="toy_leads", kind="toy_lead", exclude_status=()).exclude_status == ("deleted",)
+    assert Select(goal="toy_leads", kind="toy_lead").exclude_status == ("deleted",)
+    assert map_spec().select.exclude_status == ("deleted", "do_not_contact")  # unchanged when present
+    # dataclasses.replace runs __post_init__ again, so a later edit cannot drop it either
+    assert "deleted" in dataclasses.replace(select, exclude_status=()).exclude_status
+
+
 def test_missing_upstream_is_refused():
     with pytest.raises(SpecError, match="requires goal 'toy_leads', which is not registered"):
         GoalRegistry().register(map_spec())
@@ -430,6 +452,41 @@ def test_spec_hash_is_stable_across_processes():
         outputs.append(done.stdout.split())
     assert outputs[0] == outputs[1]
     assert outputs[0] == [spec_hash(agentic_spec()), spec_hash(map_spec())]
+
+
+KEY_RULE = '''
+def same_name_key(data):
+    return {body}
+'''
+
+
+def test_spec_hash_changes_when_a_function_body_changes(tmp_path, monkeypatch):
+    """Two modules define a key rule with the same name and module path but a
+    different body (an edited definition file between two processes)."""
+    keys = []
+    for folder, body in (("v1", 'data["company"]'), ("v2", 'data["company"].lower()')):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "toy_key_rule.py").write_text(textwrap.dedent(KEY_RULE).format(body=body),
+                                                           encoding="utf-8", newline="\r\n" if folder == "v1"
+                                                           else "\n")
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+        sys.modules.pop("toy_key_rule", None)
+        importlib.invalidate_caches()
+        keys.append(importlib.import_module("toy_key_rule").same_name_key)
+        monkeypatch.setattr(sys, "path", [p for p in sys.path if p != str(tmp_path / folder)])
+    sys.modules.pop("toy_key_rule", None)
+    assert keys[0].__module__ == keys[1].__module__ and keys[0].__qualname__ == keys[1].__qualname__
+    hashes = [spec_hash(agentic_spec(item=dataclasses.replace(agentic_spec().item, key=k))) for k in keys]
+    assert hashes[0] != hashes[1]
+    # the same body hashes the same, whatever the line ends of the file (v1 was written with CRLF)
+    (tmp_path / "v3").mkdir()
+    (tmp_path / "v3" / "toy_key_rule.py").write_text(textwrap.dedent(KEY_RULE).format(body='data["company"]'),
+                                                     encoding="utf-8", newline="\n")
+    monkeypatch.syspath_prepend(str(tmp_path / "v3"))
+    importlib.invalidate_caches()
+    same = importlib.import_module("toy_key_rule").same_name_key
+    sys.modules.pop("toy_key_rule", None)
+    assert spec_hash(agentic_spec(item=dataclasses.replace(agentic_spec().item, key=same))) == hashes[0]
 
 
 # --- Toolbox effects ---------------------------------------------------------------------

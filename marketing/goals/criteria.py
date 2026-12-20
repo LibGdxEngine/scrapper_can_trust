@@ -749,6 +749,7 @@ class SimilarityBelow(Criterion):
     def _check(self, ctx: CheckContext) -> CriterionResult:
         failing: list[str] = []
         detail: list[str] = []
+        no_reference: list[str] = []
         records = self.records(ctx)
         for members in _groups(ctx, records, self.group_by).values():
             for i, a in enumerate(members):
@@ -764,16 +765,25 @@ class SimilarityBelow(Criterion):
             ref_field = self.reference_field or self.field
             refs = ctx.related[self.reference_kind]
             for r in records:
+                compared = False
                 for ref in refs:
                     if ref.parent_key != r.parent_key:
                         continue
+                    compared = True
                     score = similarity(_text(get_value(ctx, r, self.field)), _text(ref.data.get(ref_field)))
                     if score >= self.threshold:
                         failing.append(r.key)
                         detail.append(f"{r.key} ~ {ref.key}: {score:.2f}")
+                if not compared:
+                    # Nothing to compare against is not a pass: a follow-up whose
+                    # first message is missing could repeat it word for word.
+                    no_reference.append(r.key)
         if failing:
             return self._result(FAILED, f"similarity at or above {self.threshold}: " + "; ".join(detail[:10]),
                                 failing)
+        if no_reference:
+            return self._result(NOT_CHECKED, f"no {self.reference_kind} record with the same parent to "
+                                f"compare against: {', '.join(no_reference[:10])}", no_reference)
         return self._result(PASSED, f"{len(records)} record(s) below {self.threshold}")
 
 

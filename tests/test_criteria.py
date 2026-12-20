@@ -308,6 +308,22 @@ def test_similarity_within_group_and_against_reference():
     assert run(crit, records=steps).status == NOT_CHECKED  # reference kind not loaded
 
 
+def test_similarity_without_a_reference_record_is_not_checked():
+    crit = SimilarityBelow(field="body", threshold=0.7, reference_kind="message")
+    first = rec("lead1/email", {"body": "مرحبا فريق مؤسسة الأمل"}, "lead1", kind="message")
+    orphan = rec("f9", {"body": "نص مختلف تماما عن أي رسالة أخرى"}, "lead2")
+    covered = rec("f1", {"body": "هل اطلعتم على رسالتنا السابقة؟"}, "lead1")
+    result = run(crit, records=[covered, orphan], related={"message": [first]})
+    assert result.status == NOT_CHECKED and result.failing_keys == ("f9",)
+    assert run(crit, records=[orphan], related={"message": []}).status == NOT_CHECKED
+    # a near-copy elsewhere still fails, whatever else is unchecked
+    copy = rec("f3", {"body": first.data["body"]}, "lead1")
+    assert run(crit, records=[copy, orphan], related={"message": [first]}).status == FAILED
+    # the within-group comparison without reference_kind is unchanged
+    plain = SimilarityBelow(field="body", threshold=0.7)
+    assert run(plain, records=[orphan]).status == PASSED
+
+
 def test_exactly_one_flagged_and_last():
     crit = ExactlyOneFlagged(flag_field="is_closing", order_field="step")
     good = [rec("1", {"step": 1, "is_closing": False}, "a"), rec("2", {"step": 2, "is_closing": True}, "a")]

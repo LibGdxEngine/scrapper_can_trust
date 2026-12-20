@@ -13,10 +13,11 @@ criteria and the message goals, so they are constants here):
 """
 
 import re
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, unquote_plus, urlsplit
 
 from marketing.core.text import normalise_domain, normalise_name
 
@@ -194,6 +195,12 @@ def _check_phone(value: str) -> ContactVerdict:
     return _OK
 
 
+def _host_is(host: str, domain: str) -> bool:
+    """`host` is `domain` or one of its sub-hosts. Never a plain endswith:
+    "notlinkedin.com".endswith("linkedin.com") is True, and that is another site."""
+    return host == domain or host.endswith("." + domain)
+
+
 def _whatsapp_number(value: str) -> str:
     """The digits of a WhatsApp number, from a number or a wa.me / api.whatsapp.com link."""
     value = value.strip()
@@ -203,10 +210,44 @@ def _whatsapp_number(value: str) -> str:
         host = normalise_domain(url)
         if host == "wa.me":
             return parts.path.strip("/").split("/")[0]
-        if host.endswith("whatsapp.com"):
+        if _host_is(host, "whatsapp.com"):
             return parse_qs(parts.query).get("phone", [""])[0]
         return ""
     return value
+
+
+def _person_page(url: str) -> str:
+    """Why `url` is a person's page ("" when it is not).
+
+    The plan allows public business data only, so a page that belongs to a
+    person is refused for every contact type, as the contact itself and as the
+    page it was listed on. These are the platform URL shapes that name a person
+    and never a business: LinkedIn /in/, /pub/ and the old /profile/view;
+    Facebook /people/ and profile.php. On Instagram, X, TikTok and the others a
+    person and a business use the same URL shape, so the URL cannot tell.
+    Facebook also serves some newer business pages at profile.php?id=...; such
+    a page is refused too, and the lead keeps its other contacts.
+    """
+    text = (url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text if "://" in text else "https://" + text)
+    except ValueError:
+        return ""
+    host = _platform_host(normalise_domain(text))
+    segments = [s.lower() for s in parts.path.split("/") if s]
+    if host == "linkedin.com":
+        if segments[:1] in (["in"], ["pub"]):
+            return f"a person's LinkedIn profile (linkedin.com/{segments[0]}/)"
+        if segments[:2] == ["profile", "view"]:
+            return "a person's LinkedIn profile (linkedin.com/profile/view)"
+    if host == "facebook.com":
+        if segments[:1] == ["profile.php"]:
+            return "a Facebook personal profile (facebook.com/profile.php)"
+        if segments[:1] == ["people"]:
+            return "a Facebook personal profile (facebook.com/people/)"
+    return ""
 
 
 def _check_company_page(value: str) -> ContactVerdict:
@@ -214,15 +255,19 @@ def _check_company_page(value: str) -> ContactVerdict:
         return _refuse(f"{value!r} is not an http(s) URL")
     host = normalise_domain(value)
     segments = [s for s in urlsplit(value).path.lower().split("/") if s]
-    if host.endswith("linkedin.com"):
+    if _host_is(host, "linkedin.com"):
         if segments[:1] in (["company"], ["showcase"]) and len(segments) >= 2:
             return _OK
         if segments[:1] == ["in"]:
             return _refuse(f"{value!r} is a person's LinkedIn profile (linkedin.com/in/); "
                            "only company pages are accepted")
         return _refuse(f"{value!r} is not a LinkedIn company page (linkedin.com/company/...)")
-    if not segments and host in PLATFORM_HOSTS:
+    platform = _platform_host(host)
+    if platform is not None and not segments:
         return _refuse(f"{value!r} is the platform's home page, not a brand page")
+    if platform is not None and not _platform_path(platform, value):
+        # a post, a search, a section of the platform: it names no one business
+        return _refuse(f"{value!r} is not the page of one business on {platform}")
     return _OK
 
 
@@ -239,6 +284,11 @@ def validate_contact(channel_type: str, value: str, listed_on: str,
         return _refuse("the contact value is empty")
     if not _is_http_url(listed_on or ""):
         return _refuse("a contact needs the public http(s) URL it was listed on")
+    for part, url in (("value", value), ("listed_on page", listed_on)):
+        person = _person_page(url)
+        if person:
+            return _refuse(f"the contact's {part} {url.strip()!r} is {person}; only public business "
+                           "data is stored, never a person's page")
     if channel_type == "email_generic":
         return _check_email(value, company_name, website)
     if channel_type == "phone_business":
@@ -287,7 +337,7 @@ def fitting_channel(message_channel: str, lead_data: Mapping[str, Any]) -> Mappi
         value = str(contact.get("value") or "")
         if not validate_contact(wanted, value, str(contact.get("listed_on") or ""), company, website):
             continue
-        if message_channel == "linkedin" and not normalise_domain(value).endswith("linkedin.com"):
+        if message_channel == "linkedin" and not _host_is(normalise_domain(value), "linkedin.com"):
             continue  # a brand page elsewhere is a contact, but not a LinkedIn one
         return contact
     return None
@@ -300,74 +350,412 @@ PLATFORM_HOSTS: frozenset[str] = frozenset({
     "facebook.com", "instagram.com", "linkedin.com", "wa.me", "linktr.ee", "google.com",
     "x.com", "tiktok.com", "youtube.com", "t.me", "snapchat.com", "pinterest.com",
     "threads.net", "yelp.com", "tripadvisor.com", "booking.com", "talabat.com", "elmenus.com",
-    "foursquare.com", "beacons.ai", "bio.link", "sites.google.com",
+    "foursquare.com", "beacons.ai", "bio.link", "sites.google.com", "youtu.be",
 })
-# Other spellings of the same platforms.
+# Other spellings of the same platforms. A sub-host of any of these (m., web.,
+# ar-ar., business., chat., docs., ...) belongs to the same platform: see _platform_host.
 _HOST_ALIASES = {
-    "fb.com": "facebook.com", "fb.me": "facebook.com", "twitter.com": "x.com",
-    "api.whatsapp.com": "wa.me", "maps.google.com": "google.com",
+    "fb.com": "facebook.com", "fb.me": "facebook.com", "m.me": "facebook.com",
+    "twitter.com": "x.com", "instagr.am": "instagram.com", "threads.com": "threads.net",
+    "telegram.me": "t.me", "api.whatsapp.com": "wa.me", "whatsapp.com": "wa.me",
+    "maps.google.com": "google.com",
 }
-# Mobile and regional sub-hosts of a platform.
-_SUB_HOST = re.compile(r"^(?:m|web|mobile|business|touch|mbasic|[a-z]{2}(?:-[a-z]{2})?)\.")
-# Path segments that are a section of the platform, not the business's own name.
+# Platforms with a domain per country: google.com.eg, tripadvisor.co.uk, yelp.de.
+_COUNTRY_DOMAIN = re.compile(r"(google|tripadvisor|yelp|pinterest)\.(?:com?\.)?[a-z]{2,3}")
+# Link shorteners, of a platform (maps.app.goo.gl, g.page, lnkd.in, pin.it) or
+# general. The short id is all the URL says, so it is the key, with its case
+# (short ids are case-sensitive): two businesses never share one, though one
+# business shared twice may get two keys. Without these, every short link
+# would be the one key "maps.app.goo.gl".
+SHORT_LINK_HOSTS: frozenset[str] = frozenset({
+    "maps.app.goo.gl", "goo.gl", "g.page", "g.co", "forms.gle", "lnkd.in", "pin.it",
+    "bit.ly", "t.co", "tinyurl.com", "ow.ly", "buff.ly", "rebrand.ly", "cutt.ly", "is.gd",
+})
+# Short-link path words that are a section, not an id (goo.gl/maps/<id>, g.page/r/<id>).
+_SHORT_SECTIONS = frozenset({"maps", "r", "kgs"})
+# Path segments that are a section of a platform, never a business's own name
+# (the default rule for a platform without its own rule below).
 _GENERIC_SEGMENTS = frozenset({"pages", "pg", "company", "showcase", "school", "maps", "place",
                                "biz", "groups", "people", "channel", "c", "user", "s"})
 
 
 def _platform_host(host: str) -> str | None:
-    """The platform a host belongs to, or None for an ordinary website."""
-    host = _HOST_ALIASES.get(host, host)
-    if host in PLATFORM_HOSTS:
-        return host
-    bare = _SUB_HOST.sub("", host, count=1)
-    bare = _HOST_ALIASES.get(bare, bare)
-    if bare in PLATFORM_HOSTS:
-        return bare
-    if re.fullmatch(r"google\.(?:com?\.)?[a-z]{2,3}", host):
-        return "google.com"  # google.com.eg, google.de, ...
+    """The platform a host belongs to, or None for an ordinary website.
+
+    The host and then each parent domain is looked up, label by label, so any
+    sub-host of a platform (business.facebook.com, chat.whatsapp.com,
+    docs.google.com) is that platform and the most specific entry wins
+    (sites.google.com before google.com). Comparing whole labels is what keeps
+    "notfacebook.com" an ordinary website.
+    """
+    labels = host.split(".")
+    for i in range(len(labels) - 1):
+        candidate = ".".join(labels[i:])
+        candidate = _HOST_ALIASES.get(candidate, candidate)
+        if candidate in PLATFORM_HOSTS:
+            return candidate
+        country = _COUNTRY_DOMAIN.fullmatch(candidate)
+        if country:
+            return f"{country.group(1)}.com"
     return None
 
 
-def _platform_path(platform: str, url: str) -> str:
-    """The part of a platform URL that names one business, '' when there is none."""
-    parts = urlsplit(url if "://" in url else "https://" + url)
-    raw = [s for s in parts.path.split("/") if s]
-    segments = [normalise_name(unquote(s)).replace(" ", "+") for s in raw]
-    if platform == "wa.me":
-        return _phone_digits(_whatsapp_number(url))
-    if raw[:1] and raw[0].lower() == "profile.php":
-        page_id = parse_qs(parts.query).get("id", [""])[0]
-        return f"profile.php?id={page_id}" if page_id else ""
-    kept: list[str] = []
-    for segment in segments:
-        kept.append(segment)
-        if segment not in _GENERIC_SEGMENTS:
-            return "/".join(kept)
+# --- the part of a platform URL that names one business ---------------------------------
+#
+# One rule per platform: (path segments, query) -> the identifying part, or ""
+# when the URL names no single business (a post, a video, a search, a section
+# of the platform, the home page). A rule never returns only section words.
+# Hosts, "www.", the mobile host, a trailing slash, the query string and the
+# fragment never reach the key unless the rule reads an id from the query.
+
+def _handle(segment: str) -> str:
+    """A user or page name as the platform resolves it: case does not matter,
+    every other character does ("acme.cafe" and "acme_cafe" are two accounts)."""
+    return unicodedata.normalize("NFKC", unquote(segment)).casefold()
+
+
+def _place_name(segment: str) -> str:
+    """A place name in a maps URL ("Acme+Cafe", "Acme%20Cafe"): a name, compared as names are."""
+    return normalise_name(unquote_plus(segment)).replace(" ", "+")
+
+
+def _first_handle(raw: list[str], no_business: frozenset[str]) -> str:
+    """The first segment as a user name, unless it is a section of the platform."""
+    if not raw:
+        return ""
+    first = raw[0].lower()
+    if first in no_business or first in _GENERIC_SEGMENTS:
+        return ""
+    return _handle(raw[0])
+
+
+def _default_path(raw: list[str], query: str) -> str:
+    return _first_handle(raw, frozenset())
+
+
+def _no_business(raw: list[str], query: str) -> str:
+    return ""  # youtu.be/<id> is a video
+
+
+_FACEBOOK_NO_BUSINESS = frozenset({
+    "share", "sharer", "sharer.php", "watch", "reel", "reels", "photo", "photo.php", "photos",
+    "story.php", "permalink.php", "posts", "videos", "video.php", "events", "hashtag", "search",
+    "login", "login.php", "home.php", "marketplace", "gaming", "help", "policies", "privacy", "legal",
+    "ads", "business", "l.php", "dialog", "plugins", "tr", "notes", "media", "stories", "friends",
+    "messages", "notifications", "settings", "bookmarks", "groups", "live", "fundraisers", "jobs",
+    "places", "public", "directory", "watchparty",
+})
+
+
+def _facebook(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if not raw:
+        return ""
+    if low[0] == "profile.php":
+        page_id = parse_qs(query).get("id", [""])[0].strip()
+        return f"profile.php?id={page_id}" if page_id.isdigit() else ""
+    if low[0] == "p":  # facebook.com/p/<Name-123>/: the newer page address
+        return f"p/{_handle(raw[1])}" if len(raw) > 1 else ""
+    if low[0] == "pg":  # facebook.com/pg/<name>/about: the same page as facebook.com/<name>
+        return _first_handle(raw[1:], _FACEBOOK_NO_BUSINESS)
+    if low[0] == "pages":
+        rest = raw[1:]
+        if rest[:1] and rest[0].lower() == "category":
+            rest = rest[2:3]  # pages/category/<category>/<name-id>: the category is not the page
+        elif len(rest) > 1 and rest[1].isdigit():
+            rest = rest[:2]  # pages/<name>/<id>: the id tells two pages of one name apart
+        else:
+            rest = rest[:1]
+        return "pages/" + "/".join(_handle(s) for s in rest) if rest else ""
+    if low[0] == "people":
+        rest = raw[1:3] if len(raw) > 2 and raw[2].isdigit() else raw[1:2]
+        return "people/" + "/".join(_handle(s) for s in rest) if rest else ""
+    return _first_handle(raw, _FACEBOOK_NO_BUSINESS)
+
+
+_INSTAGRAM_NO_BUSINESS = frozenset({
+    "p", "reel", "reels", "tv", "explore", "accounts", "direct", "about", "legal", "developer",
+    "web", "challenge", "emails", "stories", "tags",
+})
+
+
+def _instagram(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if low[:2] == ["explore", "locations"] and len(raw) > 2:
+        return f"explore/locations/{unquote(raw[2])}"  # a place page, by its id
+    if low[:1] == ["stories"] and len(raw) > 1:
+        return _first_handle(raw[1:], _INSTAGRAM_NO_BUSINESS | {"highlights"})  # the account's own key
+    return _first_handle(raw, _INSTAGRAM_NO_BUSINESS)
+
+
+def _linkedin(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if low[:1] in (["company"], ["showcase"], ["school"], ["in"]) and len(raw) > 1:
+        return f"{low[0]}/{_handle(raw[1])}"
+    if low[:1] == ["pub"] and len(raw) > 1:
+        return "pub/" + "/".join(_handle(s) for s in raw[1:5])  # the id is in the segments after the name
+    return ""  # feed, jobs, posts, pulse, search: no business
+
+
+def _whatsapp(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if low[:1] == ["message"] and len(raw) > 1:
+        return f"message/{unquote(raw[1])}"  # a business's short message link: its code is the id
+    if low[:1] == ["c"] and len(raw) > 1:
+        number = raw[1]  # wa.me/c/<number>: a business catalogue
+    elif not raw or low[0] == "send":
+        number = parse_qs(query).get("phone", [""])[0]
+    else:
+        number = raw[0]
+    digits = _phone_digits(unquote(number))
+    return digits if digits.isdigit() else ""  # a group invite or a channel names no business
+
+
+_MAPS_FEATURE_ID = re.compile(r"0x[0-9a-f]+:(0x[0-9a-f]+)")
+_MAPS_PLACE_ID = re.compile(r"place_id[:=]([A-Za-z0-9_-]{10,})")
+
+
+def _google(raw: list[str], query: str) -> str:
+    """A Maps place by its cid (also read from the hex feature id, whose second
+    half is the cid, and from a search result's ludocid), else its place id
+    (case-sensitive), else the place name segment of /maps/place/<name>.
+    Directions, a search and a bare map name no business."""
+    low = [s.lower() for s in raw]
+    if low[:1] == ["maps"]:
+        raw, low = raw[1:], low[1:]
+    if low[:1] == ["dir"]:
+        return ""  # directions carry two places' ids
+    params = parse_qs(query)
+    for name in ("cid", "ludocid"):
+        value = params.get(name, [""])[0].strip()
+        if value.isdigit():
+            return f"maps?cid={int(value)}"
+    text = unquote("/".join(raw) + "?" + query)
+    feature = _MAPS_FEATURE_ID.search(text.lower())
+    if feature:
+        return f"maps?cid={int(feature.group(1), 16)}"
+    place = _MAPS_PLACE_ID.search(text)
+    if place:
+        return f"maps/place_id/{place.group(1)}"
+    if low[:1] == ["place"] and len(raw) > 1 and not raw[1].startswith("@"):
+        # Only a name: two branches of one name share it, as they share the name.
+        return f"maps/place/{_place_name(raw[1])}"
     return ""
+
+
+def _google_sites(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if low[:1] in (["view"], ["site"]) and len(raw) > 1:
+        return f"{low[0]}/{_handle(raw[1])}"
+    if low[:1] == ["a"] and len(raw) > 2:
+        return f"a/{_handle(raw[1])}/{_handle(raw[2])}"  # sites.google.com/a/<domain>/<site>
+    return ""
+
+
+_X_NO_BUSINESS = frozenset({
+    "home", "search", "explore", "hashtag", "i", "intent", "share", "notifications", "messages",
+    "settings", "login", "signup", "tos", "privacy", "compose", "logout", "search-advanced",
+})
+
+
+def _x(raw: list[str], query: str) -> str:
+    return _first_handle(raw, _X_NO_BUSINESS)  # x.com/<user>/status/<id> is still <user>
+
+
+def _at_handle(raw: list[str], query: str) -> str:
+    """TikTok and Threads: only an @name is an account; anything else is content."""
+    if raw and raw[0].startswith("@") and len(raw[0]) > 1:
+        return _handle(raw[0])
+    return ""
+
+
+_YOUTUBE_NO_BUSINESS = frozenset({
+    "watch", "shorts", "playlist", "results", "embed", "live", "feed", "hashtag", "redirect",
+    "attribution_link", "account", "premium", "gaming", "music", "kids", "t", "about",
+    "howyoutubeworks", "post", "signin", "logout",
+})
+
+
+def _youtube(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if not raw:
+        return ""
+    if raw[0].startswith("@") and len(raw[0]) > 1:
+        return _handle(raw[0])
+    if low[0] == "channel" and len(raw) > 1:
+        return f"channel/{unquote(raw[1])}"  # channel ids are case-sensitive
+    if low[0] in ("c", "user") and len(raw) > 1:
+        return f"{low[0]}/{_handle(raw[1])}"
+    return _first_handle(raw, _YOUTUBE_NO_BUSINESS)
+
+
+_TELEGRAM_NO_BUSINESS = frozenset({
+    "joinchat", "addstickers", "share", "proxy", "socks", "setlanguage", "addemoji", "iv", "login",
+    "addlist", "boost",
+})
+
+
+def _telegram(raw: list[str], query: str) -> str:
+    if raw[:1] and raw[0].lower() == "s":
+        raw = raw[1:]  # t.me/s/<name>: the web preview of the same channel
+    if raw and raw[0].startswith("+"):
+        return ""  # an invite link
+    return _first_handle(raw, _TELEGRAM_NO_BUSINESS)
+
+
+def _snapchat(raw: list[str], query: str) -> str:
+    if raw[:1] and raw[0].lower() == "add" and len(raw) > 1:
+        return "@" + _handle(raw[1])  # snapchat.com/add/<name> is snapchat.com/@<name>
+    return _at_handle(raw, query)
+
+
+_PINTEREST_NO_BUSINESS = frozenset({
+    "pin", "search", "ideas", "today", "explore", "categories", "business", "login", "settings",
+    "topics", "_", "about", "videos",
+})
+
+
+def _pinterest(raw: list[str], query: str) -> str:
+    return _first_handle(raw, _PINTEREST_NO_BUSINESS)
+
+
+def _yelp(raw: list[str], query: str) -> str:
+    if raw[:1] and raw[0].lower() == "biz" and len(raw) > 1:
+        return f"biz/{_handle(raw[1])}"
+    return ""
+
+
+_TRIPADVISOR_ID = re.compile(r"-d(\d+)(?:-|\.html|$)")
+
+
+def _tripadvisor(raw: list[str], query: str) -> str:
+    # Restaurant_Review-g294201-d1234567-Reviews-Acme-Cairo.html: d<id> is the place
+    match = _TRIPADVISOR_ID.search(raw[0]) if raw else None
+    return f"d{match.group(1)}" if match else ""
+
+
+def _booking(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if low[:1] == ["hotel"] and len(raw) > 2:
+        slug = low[2].removesuffix(".html").split(".")[0]  # acme.en-gb.html -> acme
+        return f"hotel/{low[1]}/{slug}" if slug else ""
+    return ""
+
+
+def _talabat(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    for i, segment in enumerate(low[:-1]):
+        if segment in ("restaurant", "restaurants") and low[i + 1].isdigit():
+            return "/".join(low[:i + 2])  # <country>/restaurant/<id>
+    return ""
+
+
+_ELMENUS_NO_BUSINESS = frozenset({
+    "search", "offers", "login", "signup", "about", "blog", "delivery", "dine-out", "restaurants",
+    "collections",
+})
+
+
+def _elmenus(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if len(raw) >= 2 and low[0] not in _ELMENUS_NO_BUSINESS and low[1] not in _ELMENUS_NO_BUSINESS:
+        return f"{low[0]}/{_handle(raw[1])}"  # elmenus.com/<city>/<place>
+    return ""
+
+
+def _foursquare(raw: list[str], query: str) -> str:
+    low = [s.lower() for s in raw]
+    if low[:1] == ["v"] and len(raw) > 2:
+        return f"v/{low[2]}"  # v/<name>/<id>: the id is the venue
+    if low[:1] == ["v"] and len(raw) == 2:
+        return f"v/{_handle(raw[1])}"
+    return ""
+
+
+_LINK_IN_BIO_NO_BUSINESS = frozenset({
+    "admin", "login", "register", "signup", "marketplace", "blog", "help", "privacy", "terms",
+    "discover", "pricing", "features", "templates",
+})
+
+
+def _link_in_bio(raw: list[str], query: str) -> str:
+    return _first_handle(raw, _LINK_IN_BIO_NO_BUSINESS)
+
+
+_PATH_RULES: dict[str, Callable[[list[str], str], str]] = {
+    "facebook.com": _facebook, "instagram.com": _instagram, "linkedin.com": _linkedin,
+    "wa.me": _whatsapp, "google.com": _google, "sites.google.com": _google_sites, "x.com": _x,
+    "tiktok.com": _at_handle, "threads.net": _at_handle, "youtube.com": _youtube,
+    "youtu.be": _no_business, "t.me": _telegram, "snapchat.com": _snapchat,
+    "pinterest.com": _pinterest, "yelp.com": _yelp, "tripadvisor.com": _tripadvisor,
+    "booking.com": _booking, "talabat.com": _talabat, "elmenus.com": _elmenus,
+    "foursquare.com": _foursquare, "linktr.ee": _link_in_bio, "beacons.ai": _link_in_bio,
+    "bio.link": _link_in_bio,
+}
+
+
+def _split(url: str) -> tuple[list[str], str]:
+    parts = urlsplit(url if "://" in url else "https://" + url)
+    return [s for s in parts.path.split("/") if s], parts.query
+
+
+def _platform_path(platform: str, url: str) -> str:
+    """The part of a platform URL that names one business, '' when it names none."""
+    raw, query = _split(url)
+    return _PATH_RULES.get(platform, _default_path)(raw, query)
+
+
+def _short_link_path(url: str) -> str:
+    """The id of a short link, case kept; '' when the path holds no id."""
+    raw, _ = _split(url)
+    if not any(s.lower() not in _SHORT_SECTIONS for s in raw):
+        return ""
+    return "/".join(unquote(s) for s in raw)
 
 
 def lead_key(website: str | None, name: str | None, region: str | None) -> str:
     """The key that makes two records the same lead.
 
-    - an ordinary website: its normalised domain ("acme.com"), whatever the path;
-    - a platform URL (Facebook, Instagram, LinkedIn, wa.me, Linktree, Google
-      Maps and the others in PLATFORM_HOSTS): the platform plus the path part
-      that names the business ("facebook.com/acmecafe"), so two businesses on
-      Facebook are two leads; section words such as "pages" or "company" are
-      kept but do not end the key;
-    - no usable URL: "name:" plus the normalised name and region.
-    Raises ValueError when there is neither a URL nor a name.
+    - an ordinary website: its normalised domain ("acme.com"; no "www.", no
+      mobile "m."), whatever the path;
+    - a platform URL (PLATFORM_HOSTS, their aliases and every sub-host of
+      them): the platform plus the part of the path that names one business,
+      by the platform's rule in _PATH_RULES ("facebook.com/acmecafe",
+      "facebook.com/p/acme-123", "linkedin.com/company/acme",
+      "google.com/maps?cid=123", "sites.google.com/view/acme");
+    - a short link (SHORT_LINK_HOSTS): the host plus the short id, case kept
+      ("maps.app.goo.gl/AbC123");
+    - otherwise "name:" plus the normalised name and region. That includes a
+      platform URL that names no single business (an Instagram post, a Maps
+      search, a bare platform host, a platform section such as linkedin.com/feed):
+      such a URL never becomes a key, because every lead found through one
+      would then be the same lead.
+    A key is therefore never a bare platform host, nor a platform host followed
+    only by section words. "www.", upper case, a trailing slash, a tracking
+    query and a mobile host do not change it.
+
+    Raises ValueError when no key can be made: no URL that names a business
+    and no name. The caller (a save tool) reports it to the agent as a refused
+    record; there is no shared fallback key.
     """
     url = (website or "").strip()
     host = normalise_domain(url) if url else ""
     if host:
-        platform = _platform_host(host)
-        if platform is None:
-            return host
-        path = _platform_path(platform, url)
+        platform: str | None
+        if host in SHORT_LINK_HOSTS:
+            platform, path = host, _short_link_path(url)
+        else:
+            platform = _platform_host(host)
+            if platform is None:
+                return host
+            path = _platform_path(platform, url)
         if path:
             return f"{platform}/{path}"
     norm_name = normalise_name(name or "")
     if not norm_name:
+        if host:
+            raise ValueError(f"{url!r} names no single business (a post, a search, or a platform page "
+                             "shared by many) and the lead has no name: give the business's own website "
+                             "or page URL, or its name, to make its key")
         raise ValueError("A lead needs a website or page URL, or a name, to make its key")
     return f"name:{norm_name}|{normalise_name(region or '')}"

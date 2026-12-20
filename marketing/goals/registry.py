@@ -20,6 +20,17 @@ from marketing.tools import Toolbox
 
 DEFINITIONS_PACKAGE = "marketing.goals.definitions"
 
+# Toolbox tools a goal may never list. ask_human is a LangGraph interrupt: it
+# lives only in the in-memory checkpointer, so after a restart the question and
+# its answer are gone and the run cannot be resumed. A goal pauses only through
+# a database state: an approval point (BeforeRun / Deliver), or a missing fact
+# written into the record's open_points as [NEEDS INPUT: ...] (plan, section 3).
+FORBIDDEN_GOAL_TOOLS: dict[str, str] = {
+    "ask_human": ("goals have no ask_human: an in-graph interrupt cannot be resumed after a restart. "
+                  "Use an approval point (BeforeRun) to ask the owner before the run, or let the agent "
+                  "write the missing fact into the record's open_points as [NEEDS INPUT: ...]"),
+}
+
 
 def toolbox_effects() -> dict[str, str | None]:
     """Every Toolbox tool name with its effect (None if it has none)."""
@@ -47,6 +58,11 @@ class GoalRegistry:
         if spec.key in self._specs:
             raise SpecError(f"Goal {spec.key!r} is registered twice")
         for tool in spec.all_tools():
+            if tool in FORBIDDEN_GOAL_TOOLS:
+                owners = (["the lead"] if tool in spec.tools else []) + [
+                    f"subagent {sub.name!r}" for sub in spec.subagents if tool in sub.tools]
+                raise SpecError(f"Goal {spec.key!r}: tool {tool!r} is listed by {', '.join(owners)}; "
+                                f"{FORBIDDEN_GOAL_TOOLS[tool]}")
             if tool not in self._tool_effects:
                 raise SpecError(f"Goal {spec.key!r}: unknown tool {tool!r}. "
                                 f"Known tools: {', '.join(sorted(self._tool_effects))}")

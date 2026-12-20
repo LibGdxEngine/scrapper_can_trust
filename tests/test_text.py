@@ -90,6 +90,23 @@ def test_normalise_domain():
     assert normalise_domain("https://مثال.مصر/").isascii()
 
 
+@pytest.mark.parametrize(("url", "host"), [
+    ("https://m.acme.com/menu", "acme.com"),
+    ("https://mobile.acme.com", "acme.com"),
+    ("https://www.m.acme.com", "acme.com"),
+    ("https://M.Acme.com.eg/", "acme.com.eg"),
+    ("m.facebook.com", "facebook.com"),
+    ("https://m.co", "m.co"),            # two labels: nothing registrable would remain
+    ("https://m.com.eg", "m.com.eg"),    # "com.eg" is a suffix, not a site
+    ("https://m.co.uk/x", "m.co.uk"),
+    ("https://m.me/acmecafe", "m.me"),    # Messenger's own host, not a mobile edition
+    ("https://mail.acme.com", "mail.acme.com"),
+    ("https://m2.acme.com", "m2.acme.com"),
+])
+def test_normalise_domain_folds_mobile_hosts_only_when_a_domain_remains(url, host):
+    assert normalise_domain(url) == host
+
+
 def test_slug_is_ascii_and_never_transliterated():
     assert slug("Acme Coffee: Spring 2027!", "item-1") == "acme-coffee-spring-2027"
     assert slug("مقهى الشام", "lead-17") == "lead-17"
