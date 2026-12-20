@@ -37,7 +37,14 @@ from pathlib import Path
 from typing import Any, ClassVar, Final, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from marketing.core.text import contains_name, language_code, matches_language, normalise_name
+from marketing.core.text import (
+    arabic_share,
+    contains_name,
+    language_code,
+    matches_language,
+    normalise_name,
+    stopword_language,
+)
 from marketing.goals import channels
 
 CheckStatus = Literal["passed", "failed", "not_checked"]
@@ -113,6 +120,14 @@ class CriterionResult:
     status: CheckStatus
     detail: str = ""
     failing_keys: tuple[str, ...] = ()
+    # Name to show in a report: "LanguageMatches[subject]" for a labelled
+    # criterion, else the name. A goal may use one class twice, and a report
+    # that shows two equal names cannot say which one failed.
+    display: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.display:
+            object.__setattr__(self, "display", self.name)
 
     @property
     def passed(self) -> bool:
@@ -229,18 +244,28 @@ class Criterion(ABC):
     when: only records matching it are checked.
     enabled_by: name of a boolean input; when it is false the criterion does
         not apply and passes (e.g. image checks when images are off).
+    label: tells two instances of one class apart in a report. It does not
+        change what is checked, so it is not a parameter: it is left out of
+        `params()` and the spec hash, and renaming a label never makes a
+        stored run stale.
     """
     description: ClassVar[str] = ""
     when: Where | None = None
     enabled_by: str | None = None
+    label: str = ""
 
     @property
     def name(self) -> str:
         return type(self).__name__
 
+    @property
+    def display(self) -> str:
+        """`name`, or "name[label]" when a label is set."""
+        return f"{self.name}[{self.label}]" if self.label else self.name
+
     def params(self) -> dict[str, Any]:
-        """The parameters, by field name (used by the spec hash)."""
-        return {f.name: getattr(self, f.name) for f in fields(self)}
+        """The parameters, by field name (used by the spec hash); not the label."""
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "label"}
 
     def kinds_needed(self) -> tuple[str, ...]:
         """Record kinds this criterion reads from ctx.related."""
@@ -269,7 +294,7 @@ class Criterion(ABC):
 
     def _result(self, status: CheckStatus, detail: str = "",
                 failing: Iterable[str] = ()) -> CriterionResult:
-        return CriterionResult(self.name, status, detail, tuple(dict.fromkeys(failing)))
+        return CriterionResult(self.name, status, detail, tuple(dict.fromkeys(failing)), self.display)
 
     def _per_record(self, verdicts: Sequence[tuple[Record, bool | None, str]]) -> CriterionResult:
         """Combine per-record verdicts: any False fails; else any None is not_checked; else passed."""
@@ -568,21 +593,56 @@ class ValidContacts(Criterion):
 # --- text ------------------------------------------------------------------------------
 
 
+def _field_language(text: str, language: str) -> bool | None:
+    """Is one field alone clearly in another language? False only then.
+
+    `matches_language(text, "ar")` is False for every text that is not Arabic,
+    including a Latin brand name ("Acme Coffee") that says nothing about the
+    language. For an Arabic target a Latin field therefore counts as wrong only
+    when its stop words name a language (English, French, ...); a name or a
+    short phrase with no such evidence is None. A field mostly in Arabic script
+    is a real mismatch for any other target and stays False.
+    """
+    verdict = matches_language(text, language)
+    if verdict is not False or language_code(language) != "ar":
+        return verdict
+    if arabic_share(text) > 1 / 3:
+        return False  # Arabic script, but not Arabic (Persian, Urdu)
+    return False if stopword_language(text) is not None else None
+
+
 @dataclass(frozen=True, kw_only=True)
 class LanguageMatches(Criterion):
-    """The listed fields, together, are written in `language`. A language the
-    text module cannot check gives not_checked for the whole criterion."""
+    """The listed fields are written in `language`. A language the text module
+    cannot check gives not_checked.
+
+    Per record: a field that alone is clearly in another language fails the
+    record and is named (an English hook beside an Arabic topic would pass a
+    check of the joined text, which only needs a third of its letters to be
+    Arabic). Otherwise the fields are judged together: True passes, and None
+    (no evidence in any field) is not_checked, never a pass. A field that is
+    undecidable alone (a two-word call to action, a Latin brand name, an empty
+    optional field) never fails a record and never blocks one whose joined
+    text is decided. A short field in another language with a stop word of its
+    own ("Shop now", "Buy it today") is clearly foreign and fails; one with no
+    such word cannot be told and is let through when the other fields decide.
+    """
     description: ClassVar[str] = "Written in the profile's language."
     fields: tuple[str, ...]
     language: str | Ref
 
     def _check(self, ctx: CheckContext) -> CriterionResult:
         language = str(resolve(self.language, ctx))
+        code = language_code(language)
         verdicts: list[tuple[Record, bool | None, str]] = []
         for r in self.records(ctx):
-            text = "\n".join(_text(get_value(ctx, r, f)) for f in self.fields)
-            verdicts.append((r, matches_language(text, language),
-                             f"not written in {language_code(language)!r}"))
+            texts = {f: _text(get_value(ctx, r, f)) for f in self.fields}
+            wrong = [f for f, t in texts.items() if t.strip() and _field_language(t, language) is False]
+            if wrong:
+                verdicts.append((r, False, f"{', '.join(wrong)} not written in {code!r}"))
+                continue
+            joined = matches_language("\n".join(texts.values()), language)
+            verdicts.append((r, joined, f"not written in {code!r}"))
         if verdicts and all(ok is None for _, ok, _ in verdicts):
             return self._result(NOT_CHECKED, f"language {language!r} cannot be checked on this text",
                                 (r.key for r, _, _ in verdicts))

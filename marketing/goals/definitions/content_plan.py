@@ -255,11 +255,11 @@ DONE = (
     # What an owner expects as well.
     AllowedValues(field="channel", values=inputs("channels")),  # no post on a channel not chosen
     RequiredFields(fields=ITEM.complete_fields),
-    # The hook and the call to action together: a check of one short call to
-    # action alone ("Shop now") often has too few words to tell a Latin
-    # language, and "cannot tell" is never a pass. The topic is left out: in
-    # a combined check an Arabic topic would carry an English hook past it.
-    LanguageMatches(fields=("hook", "call_to_action"), language=profile("language")),
+    # All three copy fields. Each is judged alone only for being clearly in
+    # another language, and a short one with no evidence ("Shop now", a
+    # topic that is a name) never fails or blocks the record: the fields
+    # decide together, so "cannot tell" on one short field is not a failure.
+    LanguageMatches(fields=COPY_FIELDS, language=profile("language")),
     NoBannedWords(fields=COPY_FIELDS, words=profile("banned_words")),
     NoPlaceholder(fields=COPY_FIELDS),
     WithinCharLimit(field="hook", part="post"),

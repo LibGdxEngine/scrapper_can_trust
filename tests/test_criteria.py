@@ -5,6 +5,7 @@ import struct
 import pytest
 from pydantic import BaseModel
 
+from marketing.core.text import matches_language
 from marketing.goals import channels, criteria
 from marketing.goals.criteria import (
     FAILED,
@@ -213,6 +214,80 @@ def test_language_matches_profile_language_on_mixed_arabic():
     result = run(crit, records=[rec("a", {"body": body}), english], profile=AR_PROFILE)
     assert result.status == FAILED and result.failing_keys == ("b",)
     assert run(crit, records=[english], profile=EN_PROFILE).status == PASSED
+
+
+AR_TOPIC = "قهوة مختصة تناسب صباحك في القاهرة"
+AR_CTA = "اطلب الآن"
+EN_HOOK = "Discover the best coffee in town and enjoy it with your friends"
+LANG = LanguageMatches(fields=("topic", "hook", "call_to_action"), language=profile("language"))
+
+
+def test_language_one_field_in_the_wrong_language_fails_the_record():
+    # Joined, this record is more than a third Arabic and would pass; the hook alone is English.
+    mixed = rec("a", {"topic": AR_TOPIC, "hook": EN_HOOK, "call_to_action": AR_CTA})
+    ok = rec("b", {"topic": AR_TOPIC, "hook": "اكتشف أفضل قهوة في المدينة واستمتع بها مع أصدقائك",
+                   "call_to_action": AR_CTA})
+    result = run(LANG, records=[mixed, ok], profile=AR_PROFILE)
+    assert result.status == FAILED and result.failing_keys == ("a",)
+    assert "hook" in result.detail and "a:" in result.detail and "b:" not in result.detail
+    # the same with an English profile and one Arabic field
+    en_mixed = rec("c", {"topic": "Specialty coffee for your morning in the city",
+                         "hook": "اكتشف أفضل قهوة في المدينة واستمتع بها مع أصدقائك",
+                         "call_to_action": "Order now and get it today"})
+    result = run(LANG, records=[en_mixed], profile=EN_PROFILE)
+    assert result.status == FAILED and "hook" in result.detail
+
+
+def test_language_short_undecidable_field_does_not_block_a_decided_record():
+    # "Shop now" is short; the hook decides.
+    en = rec("a", {"topic": "Coffee", "hook": "Discover the best coffee in town and enjoy it with friends",
+                   "call_to_action": "Shop now"})
+    assert run(LANG, records=[en], profile=EN_PROFILE).status == PASSED
+    # a Latin brand name inside an Arabic field, or alone in a field, is not a wrong language
+    brand_inside = rec("b", {"topic": "قهوة Acme المختصة في القاهرة", "hook": "Acme Coffee",
+                             "call_to_action": AR_CTA})
+    assert matches_language("Acme Coffee", "ar") is False  # the text module's verdict for any Latin text
+    assert run(LANG, records=[brand_inside], profile=AR_PROFILE).status == PASSED
+    # an empty optional field is ignored
+    empty = rec("c", {"topic": AR_TOPIC, "hook": "", "call_to_action": None})
+    assert run(LANG, records=[empty], profile=AR_PROFILE).status == PASSED
+
+
+def test_language_short_english_phrase_in_an_arabic_record_is_a_wrong_field():
+    # An English phrase with a stop word of its own is evidence, even when short.
+    record = rec("a", {"topic": AR_TOPIC, "hook": "Buy it today", "call_to_action": AR_CTA})
+    result = run(LANG, records=[record], profile=AR_PROFILE)
+    assert result.status == FAILED and "hook" in result.detail
+
+
+def test_language_all_fields_undecidable_is_not_checked():
+    crit = LanguageMatches(fields=("hook", "call_to_action"), language=profile("language"))
+    names = rec("a", {"hook": "Acme Coffee", "call_to_action": "Brew Lab"})
+    result = run(crit, records=[names], profile=EN_PROFILE)
+    assert result.status == NOT_CHECKED and not result.passed
+    blank = rec("b", {"hook": "", "call_to_action": ""})
+    assert run(crit, records=[blank], profile=EN_PROFILE).status == NOT_CHECKED
+
+
+def test_label_tells_two_instances_apart_without_changing_name_or_params():
+    subject = LanguageMatches(fields=("subject",), language="en", label="subject")
+    body = LanguageMatches(fields=("body",), language="en", label="body")
+    plain = LanguageMatches(fields=("body",), language="en")
+    assert subject.name == body.name == "LanguageMatches"
+    assert (subject.display, body.display, plain.display) == (
+        "LanguageMatches[subject]", "LanguageMatches[body]", "LanguageMatches")
+    # a label is cosmetic: not a parameter, so it is not in the spec hash
+    assert "label" not in body.params() and body.params() == plain.params()
+    records = [rec("a", {"subject": "Hello and welcome to the shop", "body": "مرحبا بكم في المتجر الجديد"})]
+    results = {c.display: run(c, records=records) for c in (subject, body)}
+    assert results["LanguageMatches[subject]"].status == PASSED
+    bad = results["LanguageMatches[body]"]
+    assert bad.status == FAILED and bad.name == "LanguageMatches" and bad.display == "LanguageMatches[body]"
+    # an unlabelled result shows its name; the not-applicable and unresolved paths carry the label too
+    assert run(plain, records=records).display == "LanguageMatches"
+    gated = run(WithinCharLimit(field="x", part="post", enabled_by="images", label="hook"),
+                records=[], inputs=Inputs(images=False))
+    assert gated.display == "WithinCharLimit[hook]"
 
 
 def test_language_unknown_is_not_checked():
