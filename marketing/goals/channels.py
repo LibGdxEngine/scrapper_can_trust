@@ -84,6 +84,26 @@ def char_limit(channel: str, part: str) -> CharLimit | None:
     return _LIMITS_BY_KEY.get((channel.strip().lower(), part))
 
 
+# Post formats a channel takes (Goal 4's plan items, Goal 5's posts). A house
+# rule from how each platform's composer works, not a figure read from a
+# platform page: Instagram has no text-only or link post, TikTok is video and
+# photo carousels, X and Facebook take plain text. "story" is a 24-hour
+# story; "short_video" is a Reel / Short / TikTok-style clip.
+POST_FORMATS: dict[str, tuple[str, ...]] = {
+    "facebook": ("image", "carousel", "short_video", "story", "text", "link"),
+    "instagram": ("image", "carousel", "short_video", "story"),
+    "linkedin": ("image", "carousel", "short_video", "text", "link"),
+    "x": ("image", "short_video", "text", "link"),
+    "tiktok": ("short_video", "carousel"),
+}
+ALL_POST_FORMATS: tuple[str, ...] = tuple(dict.fromkeys(f for fs in POST_FORMATS.values() for f in fs))
+
+
+def post_formats(channel: str) -> tuple[str, ...]:
+    """The formats `channel` takes, or () for a channel with no post formats."""
+    return POST_FORMATS.get(channel.strip().lower(), ())
+
+
 # --- contact channels of a lead -------------------------------------------------------
 
 CONTACT_TYPES: tuple[str, ...] = (
