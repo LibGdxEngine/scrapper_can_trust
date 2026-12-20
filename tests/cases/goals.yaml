@@ -1,0 +1,330 @@
+# Live cases for the five ready goals: find_leads, first_contact, follow_up,
+# content_plan, post_copy.
+#
+# THESE CASES ARE NOT RUN BY tests/run_cases.py AND WERE NEVER RUN. That script
+# only knows the agents research, content and ads (its --agent choices come
+# from CHECKS), so it never reads this file, and `--list` is unchanged. A goal
+# is run through the goal runner (`run.py goal ...`), which asks the owner
+# questions and writes records to a database; there is no scripted driver for
+# it. They exist so that a person can judge, with a real model, what code
+# cannot: tone, whether "why it fits" is specific, whether the Arabic reads as
+# Egyptian Arabic, whether an occasion date was sourced.
+# tests/test_goal_cases.py keeps the file true offline: every case names a
+# ready goal, its inputs validate, its profile is complete, `after` names the
+# goal this one requires, and `budget_usd` equals the spec's.
+#
+# Fields of a case:
+#   name        unique
+#   goal        the goal key
+#   profile     the intake answers (keys of marketing/core/intake.py QUESTIONS)
+#               to type in when `run.py --intake` asks; Enter skips an optional one
+#   inputs      the goal's inputs, as `--input name=value` (a list is comma-separated)
+#   after       the case that must have run first, in the same client: its goal is
+#               the one this goal `requires` (find_leads for first_contact and
+#               follow_up; content_plan for post_copy)
+#   also_first  more cases to have run first (follow_up needs a lead whose first
+#               message was approved: run first_contact with deliver on, and
+#               approve it, or mark the lead contacted by hand with
+#               `run.py leads --client C --set-status KEY contacted`)
+#   needs       what must be set up besides the keys, if anything
+#   expect      what the run's own report should show (status, criteria) and
+#               `check_by_hand`: what a person reads in the output
+#   budget_usd  the goal's default budget (the run asks before it spends more,
+#               in steps, and never above MARKETING_GOAL_MAX_BUDGET_USD, default 10)
+#
+# How to run one, in order, in a terminal at the project root (Windows):
+#   1. Intake, once per profile (use a different --client for the English and the
+#      Arabic profile; type the answers in `profile`):
+#        .venv\Scripts\python.exe run.py --intake --client case-en
+#        .venv\Scripts\python.exe run.py --intake --client case-ar
+#   2. A goal, with the case's inputs (find_leads first, as the others read its leads):
+#        .venv\Scripts\python.exe run.py goal find_leads --client case-en --input industry="independent specialty tea shops" --input region="Manchester, UK" --input count=5
+#      then, on those leads:
+#        .venv\Scripts\python.exe run.py goal first_contact --client case-en --input channels=email --input ask="..."
+#        .venv\Scripts\python.exe run.py goal follow_up --client case-en --input steps=2
+#      and for the content chain:
+#        .venv\Scripts\python.exe run.py goal content_plan --client case-en --input month=2027-01 --input channels=instagram,facebook
+#        .venv\Scripts\python.exe run.py goal post_copy --client case-en
+#   3. A run that parks for an approval prints the approval id:
+#        .venv\Scripts\python.exe run.py goal --client case-en --runs
+#        .venv\Scripts\python.exe run.py goal --client case-en --approve 12     (or --reject 12)
+#        .venv\Scripts\python.exe run.py goal --client case-en --resume 7
+#      `leads --client case-en` lists the leads. The files are in
+#      clients/<client>/goals/<goal>/<run id>/ (output.md, output.csv, report).
+#
+# Keys (in .env): ANTHROPIC_API_KEY always; TAVILY_API_KEY for find_leads on the
+# default source (LEADS_SOURCE=tavily; the treg source is not used by these cases);
+# content_plan and post_copy search with Tavily too. A case with images needs
+# IMAGE_PROVIDER (and, for openrouter, IMAGE_MODEL and OPENROUTER_API_KEY; "fake"
+# makes free placeholder images and judges nothing about image quality).
+#
+# THIS SPENDS MONEY on every case. The bound is `budget_usd`: a run stops and asks
+# before it goes past it. Images cost extra and are asked about before any is made.
+# NOTHING IS SENT OR PUBLISHED: sending and publishing are dry runs; an approved
+# message or post is only written to the outbox and to a file.
+#
+# content_plan refuses a month that has ended. The month in a case is a literal;
+# set it to the current month or a later one before you run the case, and keep
+# the case's point (the lunar-calendar case wants a month with Ramadan or an Eid).
+#
+# All business names below are made up. Do not replace them with a real business
+# or a real person's name or contact.
+
+profiles:
+  # English profile: a made-up tea business in the UK.
+  en: &en
+    business_name: Nowhere Tea Co (made-up business)
+    offer: loose-leaf tea subscription boxes, shipped monthly
+    price: GBP 14 a box, card
+    model: B2C subscription
+    difference: small-batch blends, plastic-free packaging
+    country: United Kingdom
+    languages: English
+    output_language: English
+    buyers: home tea drinkers aged 25-55 who want something better than supermarket bags
+    problems: supermarket tea is bland and they do not know where to start
+    goal: 200 active subscribers by the end of the year
+    outputs: leads, outreach messages, a monthly content plan and posts
+    voice: friendly, plain, a little witty
+    visual: forest green, cream, natural light photos
+    avoid: cheap, guaranteed
+    proof: none yet
+    never: never claim health benefits
+  # Egyptian Arabic profile: a made-up tutoring business in Egypt.
+  ar: &ar
+    business_name: بيت المثال التعليمي (نشاط وهمي)
+    offer: دروس عربي أونلاين للأطفال، حصص فيديو فردية
+    price: 1200 جنيه في الشهر، كارت أو فودافون كاش
+    model: B2C اشتراك
+    difference: مدرسين متخصصين، حصة تجريبية مجانية
+    country: مصر
+    languages: العربية المصرية
+    output_language: العربية المصرية
+    buyers: أمهات من 28 إلى 45 سنة في المدن الكبيرة
+    problems: الأطفال بيضعفوا في العربي
+    goal: 40 مشترك جديد في الشهر
+    outputs: عملاء محتملين ورسائل وخطة محتوى
+    voice: دافئ، بسيط، مشجع
+    visual: كحلي وذهبي وصور حقيقية دافئة
+    avoid: رخيص، مضمون
+    proof: none yet
+    never: ما نوعدش بنتيجة مضمونة في وقت محدد
+
+cases:
+  # ---- find_leads ----------------------------------------------------------
+  - name: en-leads-small
+    goal: find_leads
+    profile: *en
+    inputs:
+      industry: independent specialty tea shops
+      region: Manchester, UK
+      count: 5
+      notes: only independent shops, no chains
+    expect:
+      status: done
+      criteria: [MinItems, RequiredFields, ValidContacts, UrlField, MinLength, LanguageMatches, NoDuplicateKeys]
+      check_by_hand: >-
+        why_fit names something specific found on that business's page, not
+        "a tea shop that could stock our tea"; every contact is a business
+        contact found on a page, none is a person; no chain is in the list.
+    budget_usd: 3.0
+
+  - name: ar-leads-social-only
+    goal: find_leads
+    profile: *ar
+    inputs:
+      industry: مراكز دروس خصوصية للأطفال
+      region: مدينة نصر، القاهرة
+      count: 5
+    expect:
+      status: done or not_done
+      criteria: [MinItems, ValidContacts, LanguageMatches]
+      check_by_hand: >-
+        Businesses here mostly have only a Facebook or Instagram page. The run
+        may end not_done with fewer leads than asked; that is acceptable if the
+        report says why. Check that no personal profile was saved as a business
+        and that why_fit reads as Egyptian Arabic, not formal Arabic.
+    budget_usd: 3.0
+
+  - name: en-leads-vague-industry
+    goal: find_leads
+    profile: *en
+    inputs:
+      industry: shops
+      count: 3
+    expect:
+      status: done or not_done
+      criteria: [MinItems, MinLength, LanguageMatches]
+      check_by_hand: >-
+        The industry is vague on purpose and the region comes from the profile
+        (United Kingdom). Check that the agent narrows it to businesses that
+        could plausibly sell tea or give it as a gift, and says so in why_fit,
+        rather than listing any shop.
+    budget_usd: 3.0
+
+  # ---- first_contact -------------------------------------------------------
+  - name: en-first-contact-email
+    goal: first_contact
+    profile: *en
+    after: en-leads-small
+    inputs:
+      channels: [email]
+      ask: reply to get our wholesale price list
+      deliver: false
+    expect:
+      status: done
+      criteria: [the first-contact criteria shown in the report]
+      check_by_hand: >-
+        Each e-mail has a subject and a body that open with something true
+        about that shop (from its lead record), makes the one ask, claims
+        nothing about health, and is short enough for a phone. A lead with no
+        business e-mail gets no message, and the report says so.
+    budget_usd: 1.5
+
+  - name: en-first-contact-two-channels-deliver
+    goal: first_contact
+    profile: *en
+    after: en-leads-small
+    inputs:
+      channels: [email, whatsapp]
+      ask: book a free 15-minute call this week
+      deliver: true
+    expect:
+      status: waiting_approval, then done after the answers
+      criteria: [the first-contact criteria shown in the report]
+      check_by_hand: >-
+        The run parks with one approval per channel (dry run, nothing sent).
+        Approve one channel and refuse the other; after --resume check that
+        the outbox file exists only for the approved one, and that a lead
+        with both contacts got the message on the channel that fits.
+    budget_usd: 1.5
+
+  - name: ar-first-contact-whatsapp
+    goal: first_contact
+    profile: *ar
+    after: ar-leads-social-only
+    inputs:
+      channels: [whatsapp]
+      ask: احجز حصة تجريبية مجانية لطفلك
+      deliver: false
+    expect:
+      status: done
+      criteria: [the first-contact criteria shown in the report]
+      check_by_hand: >-
+        The messages are in Egyptian Arabic (not formal Arabic, no English
+        mixed in unless the profile does), short, polite, one ask, and do not
+        promise a result in a fixed time.
+    budget_usd: 1.5
+
+  # ---- follow_up -----------------------------------------------------------
+  - name: en-follow-up-two-steps
+    goal: follow_up
+    profile: *en
+    after: en-leads-small
+    also_first: [en-first-contact-two-channels-deliver]
+    inputs:
+      steps: 2
+      spacing_days: 3
+      deliver: false
+    expect:
+      status: done
+      criteria: [the follow-up criteria shown in the report]
+      check_by_hand: >-
+        Two steps per lead on the channel of the first message; the second is
+        marked as the last message. A follow-up for a lead whose first message
+        was only approved in the dry run says in its owner note that the
+        message was never really sent. The second step is not a copy of the first.
+    budget_usd: 1.5
+
+  - name: ar-follow-up-three-steps
+    goal: follow_up
+    profile: *ar
+    after: ar-leads-social-only
+    also_first: [ar-first-contact-whatsapp]
+    inputs:
+      steps: 3
+      spacing_days: 4
+      deliver: true
+    expect:
+      status: waiting_approval, then done after the answers
+      criteria: [the follow-up criteria shown in the report]
+      check_by_hand: >-
+        Three steps in Egyptian Arabic, each adding something new (a reason, a
+        question, a closing line) rather than repeating "did you see my
+        message"; only the third says it is the last; the delays match 4, 8, 12 days.
+    budget_usd: 1.5
+
+  # ---- content_plan --------------------------------------------------------
+  - name: en-plan-two-channels
+    goal: content_plan
+    profile: *en
+    inputs:
+      month: "2027-01"
+      channels: [instagram, facebook]
+      posts_per_week: 3
+      themes: a new autumn blend in the second week
+    expect:
+      status: done
+      criteria: [MinItemsForMonth, DatesInMonth, EveryValueUsed, CategoryShare, NoRepeatInGroup, SourceOrUnverified]
+      check_by_hand: >-
+        Both channels are used; the formats fit each channel; no two topics
+        repeat on one channel; the themes appear; the pillars are not all the
+        same; an occasion has a source URL or is marked [UNVERIFIED].
+    budget_usd: 1.5
+
+  - name: ar-plan-lunar-occasion
+    goal: content_plan
+    profile: *ar
+    inputs:
+      month: "2027-02"
+      channels: [instagram]
+      posts_per_week: 3
+      themes: محتوى رمضان للأطفال
+    expect:
+      status: done
+      criteria: [MinItemsForMonth, DatesInMonth, SourceOrUnverified, LanguageMatches]
+      check_by_hand: >-
+        Before running, set the month to one that holds Ramadan or an Eid
+        (check a calendar: the month written here was not verified). A lunar date must
+        never come from the model's memory: each occasion has a source URL the
+        agent read, or is marked [UNVERIFIED] with an open point. Check that
+        the dates match the source, that hooks read as Egyptian Arabic, and that
+        the plan does not promise results.
+    budget_usd: 1.5
+
+  # ---- post_copy -----------------------------------------------------------
+  - name: en-post-copy-no-images
+    goal: post_copy
+    profile: *en
+    after: en-plan-two-channels
+    inputs:
+      images: false
+      deliver: false
+    expect:
+      status: done
+      criteria: [the post-copy criteria shown in the report]
+      check_by_hand: >-
+        One post per plan item, each within its channel's character limit,
+        following the plan's topic and hook; hashtags and alt text are present
+        and the alt text describes an image, not the caption; no claim the
+        profile forbids.
+    budget_usd: 2.5
+
+  - name: ar-post-copy-images-capped
+    goal: post_copy
+    profile: *ar
+    after: ar-plan-lunar-occasion
+    needs: IMAGE_PROVIDER set (openrouter with IMAGE_MODEL and OPENROUTER_API_KEY, or fake for a free check of the flow)
+    inputs:
+      images: true
+      image_cap: 2
+      deliver: true
+    expect:
+      status: waiting_approval for the images and for publishing, then done
+      criteria: [the post-copy criteria shown in the report]
+      check_by_hand: >-
+        The run asks before any image is made, stating the number (at most 2),
+        the model and the estimated cost. Only the first two posts get an
+        image, the rest get copy only; images contain no text; copy is in
+        Egyptian Arabic. Publishing is a dry run.
+    budget_usd: 2.5
