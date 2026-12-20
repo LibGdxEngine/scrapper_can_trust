@@ -8,6 +8,8 @@ from marketing.tools.human import ask_human
 from marketing.tools.keywords import google_suggest
 from marketing.tools.leads import FIND_BUSINESSES_COST, make_find_businesses
 from marketing.tools.links import make_check_links
+from marketing.tools.media import POST_IMAGE_COST, make_post_image
+from marketing.tools.messages import make_read_first_messages
 from marketing.tools.metering import TAVILY_EXTRACT, TAVILY_SEARCH, ToolCost, ToolDef, report_cost
 
 __all__ = ["ToolCost", "ToolDef", "Toolbox", "report_cost"]
@@ -46,6 +48,8 @@ class Toolbox:
         "read_spreadsheet": "read",   # reads a file in the client folder
         "check_links": "read",        # free HTTP requests to check report links
         "find_businesses": "spend",   # business listings from treg (Maps) or Tavily, billed per call
+        "generate_post_image": "spend",  # one image per post from the image provider, billed per image
+        "read_first_messages": "read",   # a lead's first messages from the goals store, no money
     }
 
     # The cost rule of every spend tool, required like its effect: a goal run
@@ -56,6 +60,7 @@ class Toolbox:
         "search": TAVILY_SEARCH,
         "extract": TAVILY_EXTRACT,
         "find_businesses": FIND_BUSINESSES_COST,  # the tool reports its real cost (tools/leads.py)
+        "generate_post_image": POST_IMAGE_COST,  # reports its real cost (tools/media.py)
     }
 
     def __init__(self, root: Path, wrap=None, *, extra=None, services=None):
@@ -71,6 +76,10 @@ class Toolbox:
             "check_links": lambda: make_check_links(self.root),
             # Built on first use only: an agent without it never needs a lead source configured.
             "find_businesses": lambda: make_find_businesses(self),
+            # The image provider is resolved at the first image, so a run without images needs none.
+            "generate_post_image": lambda: make_post_image(self),
+            # Reads the store the goal runner hands over in `services`.
+            "read_first_messages": lambda: make_read_first_messages(self),
         }
         self._built: dict = {}
         missing = set(self._builders) - set(self.EFFECTS)
