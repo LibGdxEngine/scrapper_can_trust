@@ -37,6 +37,7 @@ from langgraph.types import Command
 from marketing.core.tracker import Reservation
 from marketing.goals.ledger import (
     HALT_MESSAGES,
+    Admission,
     GoalCallRefused,
     RunLedger,
     admitted_call,
@@ -123,29 +124,52 @@ class GoalGuard(AgentMiddleware):
         except GoalCallRefused as refused:
             return AIMessage(content=str(refused))
 
+    def _close_model(self, admitted: Reservation, admission: Admission, error: BaseException | None) -> None:
+        """After the admitted call, however it ended.
+
+        With a reply, the tracker's callback recorded the real cost before
+        the call returned: the estimate is given back. With an error the
+        tracker saw, it charged the estimate or gave it back
+        (GoalTracker.unanswered). What is left is a call no callback
+        reported: cancelled in flight (the request was sent: charged), or
+        never started (nothing was sent). Either way the step this call
+        used gets its row, so the stored step count stays the number of
+        admitted calls.
+        """
+        tracker = self.ledger.tracker
+        if not admission.closed and tracker is not None:
+            tracker.unanswered(admitted, agent=self.agent, model=admission.model, error=error,
+                               counted=True, sent=admission.used)
+        admitted.release()  # does nothing when the reservation was settled above
+        self.ledger.check_spend()
+
     def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         admitted = self._admit_model(request)
         if isinstance(admitted, AIMessage):
             return admitted
-        try:
-            with admitted_call():
+        error: BaseException | None = None
+        with admitted_call(admitted) as admission:
+            try:
                 return handler(request)
-        finally:
-            # The tracker's callback recorded the real cost before the call
-            # returned; the estimate is given back, then real spend is checked.
-            admitted.release()
-            self.ledger.check_spend()
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                self._close_model(admitted, admission, error)
 
     async def awrap_model_call(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
         admitted = self._admit_model(request)
         if isinstance(admitted, AIMessage):
             return admitted
-        try:
-            with admitted_call():
+        error: BaseException | None = None
+        with admitted_call(admitted) as admission:
+            try:
                 return await handler(request)
-        finally:
-            admitted.release()
-            self.ledger.check_spend()
+            except BaseException as exc:  # a cancelled task too
+                error = exc
+                raise
+            finally:
+                self._close_model(admitted, admission, error)
 
     # ---- tool calls ----------------------------------------------------------------
 

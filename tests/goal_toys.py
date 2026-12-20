@@ -273,6 +273,7 @@ class ToyTools:
                                   cost=ToolCost(estimate=_lookup_estimate)),
             "toy_big": ToolDef(build=_big, effect="read"),
             "toy_inner": ToolDef(build=self._inner, effect="read"),
+            "toy_inner_async": ToolDef(build=self._inner_async, effect="read"),
         }
 
     def _inner(self, toolbox: Any) -> Any:
@@ -281,6 +282,13 @@ class ToyTools:
             return str(self.inner_model.invoke(f"Shorten: {text}").content)
 
         return StructuredTool.from_function(func=toy_inner, name="toy_inner")
+
+    def _inner_async(self, toolbox: Any) -> Any:
+        async def toy_inner_async(text: str) -> str:
+            """The same, awaited in the agent's own task: a cancelled run cancels this call too."""
+            return str((await self.inner_model.ainvoke(f"Shorten: {text}")).content)
+
+        return StructuredTool.from_function(coroutine=toy_inner_async, name="toy_inner_async")
 
     def _artifact(self, toolbox: Any) -> Any:
         services = toolbox.services

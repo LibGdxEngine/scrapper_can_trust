@@ -28,7 +28,7 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -522,6 +522,56 @@ class Store:
             existing = self._unfinished_id(run.client, run.goal)
             raise UnfinishedRunExists(run.client, run.goal, existing) from exc
         return Run.from_row(row) if row else None
+
+    def park(self, run_id: int, statuses: Iterable[str],
+             approvals: Sequence[tuple[str, str, dict[str, Any]]]) -> list[Approval] | None:
+        """Ask the owner and park the run, in one transaction.
+
+        approvals: (kind, point, payload) of each question, in order. While
+        the run's status is one of `statuses`, every question becomes a
+        pending `approvals` row and the run becomes `waiting_approval`
+        (reason and error cleared, `finished_at` NULL). Returns the new rows,
+        or None when the status was another one (then nothing is written).
+
+        One transaction because the two writes are one fact. Written apart, a
+        crash between them leaves a question on a run that is not waiting
+        for it (it could not be answered, and the continuation asked a
+        second time), or a waiting run with no question at all. If the
+        status change breaks the one-unfinished-run index (a finished run is
+        parked again while another run of the goal is unfinished),
+        UnfinishedRunExists is raised and the questions are rolled back.
+        """
+        if not approvals:
+            raise ValueError("park needs at least one approval")
+        for kind, _point, _payload in approvals:
+            if kind not in APPROVAL_KINDS:
+                raise ValueError(f"bad approval kind: {kind!r}")
+        clause, wanted = _in("status", statuses)
+        now = time.time()
+        created: list[Approval] = []
+        try:
+            with self._write() as db:
+                if db.execute(f"SELECT 1 FROM goal_runs WHERE id = ? AND {clause}",
+                              (run_id, *wanted)).fetchone() is None:
+                    return None
+                seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM approvals WHERE run_id = ?",
+                                 (run_id,)).fetchone()[0]
+                for offset, (kind, point, payload) in enumerate(approvals, start=1):
+                    row = db.execute(
+                        "INSERT INTO approvals (run_id, seq, kind, point, payload_json, asked_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
+                        (run_id, seq + offset, kind, point, _dump(payload), now)).fetchone()
+                    created.append(Approval.from_row(row))
+                db.execute("UPDATE goal_runs SET status = 'waiting_approval', reason = '', error = '', "
+                           "finished_at = NULL, updated_at = ? WHERE id = ?", (now, run_id))
+        except sqlite3.IntegrityError as exc:
+            if "goal_runs.client, goal_runs.goal" not in str(exc):
+                raise
+            run = self.get_run(run_id)
+            assert run is not None
+            existing = self._unfinished_id(run.client, run.goal)
+            raise UnfinishedRunExists(run.client, run.goal, existing) from exc
+        return created
 
     def list_runs(self, *, client: str | None = None, goal: str | None = None,
                   statuses: Iterable[str] | None = None, limit: int | None = None) -> list[Run]:

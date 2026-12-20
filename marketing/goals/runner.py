@@ -358,7 +358,13 @@ class GoalRunner:
         return gate.apply_answer(self.store, approval_id, reply, client=client, items=items)
 
     def stop(self, run_id: int, *, client: str) -> Run:
-        """Stop an unfinished run; its records are kept. A finished run is returned unchanged.
+        """Stop a run that is still open; its records are kept. A closed run is returned unchanged.
+
+        Open means unfinished or `failed` (gate.OPEN_STATUSES). A failed run
+        can be continued, so it is not closed, and it must be closable: once
+        another run of its goal has started it can no longer be continued
+        (one unfinished run per goal), and without a stop no surface could
+        act on it. `done`, `not_done`, `stopped` and `stale` are closed.
 
         The status is written first, so the stop holds even if the segment is
         running in another process; a running segment sees it before its next
@@ -366,7 +372,7 @@ class GoalRunner:
         poll interval elsewhere) and does not overwrite it.
         """
         self._require(run_id, client)
-        stopped = self.store.update_run_if(run_id, UNFINISHED_STATUSES, status="stopped",
+        stopped = self.store.update_run_if(run_id, gate.OPEN_STATUSES, status="stopped",
                                            reason=REASON_STOPPED, finished_at=time.time())
         live = self._live.get(run_id)
         if live is not None:
@@ -408,6 +414,7 @@ class GoalRunner:
                 finally:
                     # Every step row is in the database before the outcome is
                     # decided, so the totals a surface reads are final.
+                    segment.tracker.settle_open_calls()
                     await asyncio.to_thread(segment.writer.close)
                 return await asyncio.to_thread(self._conclude, segment, error)
             except RunStateError:
@@ -439,8 +446,20 @@ class GoalRunner:
         run = self._require(run_id)
         if run.status not in RESUMABLE_STATUSES:
             raise RunStateError(f"Goal run {run_id} is {run.status}; it cannot be executed.")
-        if run.status == "waiting_approval" and self.store.pending_approvals(run_id):
-            return run
+        if self.store.pending_approvals(run_id):
+            # A question is open: the run waits for its answer, whatever its
+            # status says. A crash between "ask" and "park" (before the two
+            # were one transaction) could leave a pending approval on a run
+            # that is not waiting; that question is reused, never asked again.
+            if run.status == "waiting_approval":
+                return run
+            try:
+                waiting = self.store.update_run_if(run_id, RESUMABLE_STATUSES, status="waiting_approval",
+                                                   reason="", error="", finished_at=None)
+            except UnfinishedRunExists as exc:
+                raise RunStateError(
+                    f"Goal run {run_id} failed earlier and cannot be continued: {exc}.") from exc
+            return waiting or self._require(run_id)
         if spec is None or spec_hash(spec) != run.spec_hash:
             self._live.pop(run_id, None)
             stale = self.store.update_run_if(run_id, RESUMABLE_STATUSES, status="stale",

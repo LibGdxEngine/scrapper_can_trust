@@ -62,6 +62,7 @@ from langchain_core.outputs import LLMResult
 
 from marketing.core.store import Store
 from marketing.core.tracker import Reservation, RunTracker, _requested_spec, _short
+from marketing.providers.image import NOT_SENT_ERRORS
 from marketing.providers.llm import goal_max_tokens
 from marketing.providers.prices import ModelPrice
 
@@ -70,6 +71,9 @@ FAILED = "failed"
 STOPPED = "stopped"
 BUDGET = "budget"
 STEP_LIMIT = "step_limit"
+
+# The kind of a reservation made at the second door (a model call no guard admitted).
+OUTSIDE = "model-outside-guard"
 
 HALT_MESSAGES = {
     FAILED: "Stopped: this run hit a problem it cannot continue from. Nothing more can be done in this run.",
@@ -134,38 +138,57 @@ def step_args(args: Any) -> Any:
 # ---- estimates ---------------------------------------------------------------------
 
 
+def text_weight(text: str) -> int:
+    """The size of `text` for the estimate, in half tokens: an ASCII character is 1, any other is 2.
+
+    This is an estimate, not a tokenizer; no tokenizer is called before a
+    request. Latin text needs about four characters per token, so two per
+    token is about twice the real figure. That rule is not safe for other
+    scripts: Arabic words are split into more pieces, and in vowelled Arabic
+    every diacritic is a code point of its own and often a token of its own,
+    so the count approaches one token per character. Every non-ASCII
+    character is therefore counted as a whole token. A script a tokenizer
+    falls back to bytes for (some emoji, rare characters) can still exceed
+    that; the check of real spend after each call (RunLedger.check_spend) is
+    what covers an estimate that was too low.
+    """
+    return 2 * len(text) - len(text.encode("ascii", "ignore"))
+
+
 def content_chars(content: Any) -> int:
-    """Characters in a message's content (a string, or a list of content blocks)."""
+    """Weighted characters (text_weight) of a message's content: a string, or a list of content blocks."""
     if content is None:
         return 0
     if isinstance(content, str):
-        return len(content)
+        return text_weight(content)
     if isinstance(content, (list, tuple)):
         return sum(content_chars(block) for block in content)
     if isinstance(content, Mapping):
         text = content.get("text")
         if isinstance(text, str):
-            return len(text)
-    return len(json.dumps(content, ensure_ascii=False, default=str))
+            return text_weight(text)
+    return text_weight(json.dumps(content, ensure_ascii=False, default=str))
 
 
 def messages_chars(messages: Iterable[Any]) -> int:
-    """Characters of a list of messages: their text and the arguments of their tool calls."""
+    """Weighted characters of a list of messages: their text and the arguments of their tool calls."""
     total = 0
     for message in messages:
         total += content_chars(getattr(message, "content", message))
         for call in getattr(message, "tool_calls", None) or []:
-            total += len(str(call.get("name", ""))) + len(json.dumps(call.get("args", {}), ensure_ascii=False,
-                                                                    default=str))
+            total += text_weight(str(call.get("name", "")))
+            total += text_weight(json.dumps(call.get("args", {}), ensure_ascii=False, default=str))
     return total
 
 
 def estimate_model_usd(chars: int, price: ModelPrice, max_tokens: int) -> float:
     """What one model call may cost: `chars` / 2 input tokens plus a full `max_tokens` of output.
 
-    Deliberately high (plan, risk 4). Two characters per token is about twice
-    what English text needs and still covers Arabic and JSON; it also covers
-    Anthropic's 1.25x price for writing the prompt cache. The output is
+    `chars` are weighted characters (text_weight): two ASCII characters, or
+    one character of any other script, count as one input token.
+    Deliberately high (plan, risk 4): about twice what English and JSON
+    need, which also covers Anthropic's 1.25x price for writing the prompt
+    cache, and at least one token per character for Arabic. The output is
     priced as if the model used its whole allowance.
     """
     return (chars / 2 * price.input + max_tokens * price.output) / 1_000_000
@@ -192,17 +215,29 @@ class GoalCallRefused(ModelError):
 
 @dataclass
 class Admission:
-    """Set by the guard around a model call it admitted; used up by that call (see the module docstring)."""
+    """Set by the guard around a model call it admitted; used up by that call (see the module docstring).
+
+    reservation: the money the guard set aside for the call (None when the
+        block is entered without a guard).
+    used: a model call started inside the block, so its request is about to
+        be sent. closed: that call's step row is written (the tracker saw
+        its reply or its error). A call that is used and not closed was
+        cancelled in flight: no callback will ever report it.
+    model: the model the call asked for, for its step row.
+    """
+    reservation: Reservation | None = None
     used: bool = False
+    closed: bool = False
+    model: str = ""
 
 
 _ADMITTED: ContextVar[Admission | None] = ContextVar("marketing_goal_admission", default=None)
 
 
 @contextlib.contextmanager
-def admitted_call() -> Iterator[Admission]:
+def admitted_call(reservation: Reservation | None = None) -> Iterator[Admission]:
     """The guard wraps the model call it admitted in this block."""
-    admission = Admission()
+    admission = Admission(reservation=reservation)
     token = _ADMITTED.set(admission)
     try:
         yield admission
@@ -210,13 +245,36 @@ def admitted_call() -> Iterator[Admission]:
         _ADMITTED.reset(token)
 
 
-def take_admission() -> bool:
-    """True once for a model call started inside `admitted_call()`; False for any other call."""
+def claim_admission() -> Admission | None:
+    """The admission of a model call started inside `admitted_call()`, once; None for any other call."""
     admission = _ADMITTED.get()
     if admission is None or admission.used:
-        return False
+        return None
     admission.used = True
-    return True
+    return admission
+
+
+def take_admission() -> bool:
+    """True once for a model call started inside `admitted_call()`; False for any other call."""
+    return claim_admission() is not None
+
+
+def request_not_sent(error: BaseException | None) -> bool:
+    """True when `error` proves the paid request never left this process.
+
+    Only two things prove it: the ledger's own refusal (raised before the
+    call), and a connection that was never made (providers/image.py
+    NOT_SENT_ERRORS; the provider SDKs raise their own error `from` the
+    httpx one, so the chain of causes is followed). Everything else, a
+    read timeout and a cancelled task included, may have reached the
+    provider and been billed.
+    """
+    current, hops = error, 0
+    while current is not None and hops < 10:
+        if isinstance(current, (GoalCallRefused, *NOT_SENT_ERRORS)):
+            return True
+        current, hops = current.__cause__, hops + 1
+    return False
 
 
 class RunLedger:
@@ -305,7 +363,8 @@ class RunLedger:
 
     # ---- admission -----------------------------------------------------------
 
-    def admit_model(self, estimate_usd: float, *, name: str = "", counted: bool = True) -> Reservation:
+    def admit_model(self, estimate_usd: float, *, name: str = "", counted: bool = True,
+                    kind: str = "model") -> Reservation:
         """Admit one model call or raise GoalCallRefused. One atomic check.
 
         counted=True (the guard's door): the call uses up a step, so a limit
@@ -321,7 +380,7 @@ class RunLedger:
             if counted and self.steps >= self.max_steps:
                 self.step_limit = True
                 raise GoalCallRefused(STEP_LIMIT)
-            reservation = self._reserve(estimate_usd, "model", name)
+            reservation = self._reserve(estimate_usd, kind, name)
             if counted:
                 self.steps += 1
             return reservation
@@ -455,6 +514,7 @@ class GoalTracker(RunTracker):
         self._goal_lock = threading.Lock()
         self._counted: dict[Any, bool] = {}
         self._outside: dict[Any, Reservation] = {}
+        self._admissions: dict[Any, Admission] = {}
         self._local = threading.local()
 
     def _log(self, agent: str, text: str) -> None:
@@ -465,7 +525,10 @@ class GoalTracker(RunTracker):
 
     def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id: Any,
                             metadata: dict[str, Any] | None = None, **kwargs: Any) -> None:
-        admitted = take_admission()
+        admission = claim_admission()
+        admitted = admission is not None
+        if admission is not None:
+            admission.model = _requested_spec(metadata) or ""
         if not admitted:
             # Not the guard's call: deepagents' summarization, or anything
             # else that calls a model inside the run. Same budget rule; no step.
@@ -476,29 +539,73 @@ class GoalTracker(RunTracker):
                 raise GoalCallRefused(FAILED)
             params = kwargs.get("invocation_params") or {}
             chars = sum(messages_chars(batch) for batch in messages or [])
-            chars += len(json.dumps(params.get("tools") or [], ensure_ascii=False, default=str))
+            chars += text_weight(json.dumps(params.get("tools") or [], ensure_ascii=False, default=str))
             max_tokens = params.get("max_tokens") or (metadata or {}).get("ls_max_tokens")
             if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
                 max_tokens = goal_max_tokens()
             estimate = estimate_model_usd(chars, ModelPrice(price[0], price[1], price[2]), max_tokens)
-            reservation = self.ledger.admit_model(estimate, name=requested or "", counted=False)
+            reservation = self.ledger.admit_model(estimate, name=requested or "", counted=False,
+                                                  kind=OUTSIDE)
             with self._goal_lock:
                 self._outside[run_id] = reservation
         with self._goal_lock:
             self._counted[run_id] = admitted
+            if admission is not None:
+                self._admissions[run_id] = admission
         super().on_chat_model_start(serialized, messages, run_id=run_id, metadata=metadata, **kwargs)
 
-    def _close_call(self, run_id: Any) -> bool:
+    def _close_call(self, run_id: Any) -> tuple[bool, Reservation | None]:
+        """End the bookkeeping of one call: (was it a counted step, the reservation still to close)."""
         with self._goal_lock:
             counted = self._counted.pop(run_id, False)
             reservation = self._outside.pop(run_id, None)
-        if reservation is not None:
+            admission = self._admissions.pop(run_id, None)
+        if admission is not None:
+            admission.closed = True
+            reservation = admission.reservation
+        return counted, reservation
+
+    def unanswered(self, reservation: Reservation, *, agent: str, model: str, error: BaseException | None,
+                   counted: bool, sent: bool = True) -> None:
+        """A model call that ended without a reply: one step row, and the estimate unless nothing was sent.
+
+        The same rule as for a paid tool (goals/guard.py): a call that failed
+        or was cancelled after its request may have left may have been
+        billed, and the tracker has no usage to price it by, so it is
+        charged what was reserved for it. Giving the reservation back would
+        record $0 for money that may be gone. Only a call that provably
+        never left (`sent` False, or request_not_sent) costs nothing.
+        """
+        text = f"error: {type(error).__name__}: {error}" if error is not None else "ended without a reply"
+        cost = 0.0
+        if not sent or request_not_sent(error):
             reservation.release()
-        return counted
+        elif reservation.settle(reservation.usd):
+            cost = reservation.usd
+            text = f"charged the estimate (the request may have been sent): {text}"
+        self.writer.put(agent, "model", model.split(":", 1)[-1] or "unknown", short(text), counted=counted,
+                        cost_usd=cost)
+        self.ledger.check_spend()
+
+    def settle_open_calls(self) -> None:
+        """At the end of a segment: calls made outside the guard that no callback ever closed.
+
+        A cancelled task ends such a call without `on_llm_end` or
+        `on_llm_error`; its reservation would simply be forgotten with this
+        tracker, which is $0 for a request that was sent.
+        """
+        with self._goal_lock:
+            pending = list(self._outside.items())
+            self._outside.clear()
+        for run_id, reservation in pending:
+            self.unanswered(reservation, agent=self._agent_by_run.get(run_id, "?"),
+                            model=self._requested_by_run.get(run_id) or "", error=None, counted=False)
 
     def on_llm_end(self, response: LLMResult, *, run_id: Any, **kwargs: Any) -> None:
         agent = self._agent_by_run.get(run_id, "?")
-        counted = self._close_call(run_id)
+        counted, reservation = self._close_call(run_id)
+        if reservation is not None and reservation.kind == OUTSIDE:
+            reservation.release()  # the guard gives its own back after the call
         self._local.counted = counted
         self._local.rows = 0
         try:
@@ -517,12 +624,15 @@ class GoalTracker(RunTracker):
     def on_llm_error(self, error: BaseException, *, run_id: Any, **kwargs: Any) -> None:
         agent = self._agent_by_run.get(run_id, "?")
         requested = self._requested_by_run.get(run_id)
-        counted = self._close_call(run_id)
+        counted, reservation = self._close_call(run_id)
         # A call the guard admitted used up a step whether or not it
         # answered, so it has a row: the stored step count then equals the
         # number of admitted calls after a failure and a restart too.
-        self.writer.put(agent, "model", (requested or "unknown").split(":", 1)[-1],
-                        short(f"error: {type(error).__name__}: {error}"), counted=counted)
+        if reservation is not None:
+            self.unanswered(reservation, agent=agent, model=requested or "", error=error, counted=counted)
+        else:  # admitted without a reservation: there is no estimate to charge
+            self.writer.put(agent, "model", (requested or "unknown").split(":", 1)[-1],
+                            short(f"error: {type(error).__name__}: {error}"), counted=counted)
         super().on_llm_error(error, run_id=run_id, **kwargs)
 
     def _record_usage(self, agent: str, msg: Any, *, requested: str | None = None,

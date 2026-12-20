@@ -44,6 +44,12 @@ REASON_BUDGET = "budget"
 REASON_BUDGET_CAP = "budget_cap"
 REASON_POINT_REFUSED = "point_refused"
 
+# Runs the owner can still act on: the unfinished ones, and a `failed` run,
+# which stays open until it is continued or stopped. `failed` is not in the
+# store's unfinished set on purpose (a failed run must not block a new run of
+# its goal), so everything that asks "is this run still open" uses this.
+OPEN_STATUSES = (*UNFINISHED_STATUSES, "failed")
+
 
 class ApprovalError(ValueError):
     """An answer that cannot be applied; the message is for the person answering."""
@@ -90,13 +96,16 @@ def ask_points(store: Store, spec: GoalSpec, run: Run, inputs: BaseModel, select
     due = points_due(spec, inputs)
     asked = {approval.point: approval for approval in store.list_approvals(run.id)
              if approval.kind == "point"}
-    for point in spec.before_run:
-        if point.name not in due or point.name in asked:
-            continue
-        payload = {"question": point.question, **dict(point.payload(inputs, selected, profile))}
-        asked[point.name] = store.create_approval(run.id, "point", point.name, payload)
-        _record_step(store, run.id, point.name, f"asked: {point.question}")
-    return all(asked[name].status == "approved" for name in due)
+    new = [("point", point.name,
+            {"question": point.question, **dict(point.payload(inputs, selected, profile))})
+           for point in spec.before_run if point.name in due and point.name not in asked]
+    if new:
+        # Questions and the waiting status in one transaction (Store.park).
+        # None: the run was stopped meanwhile, and nothing was asked.
+        for approval in store.park(run.id, ("running",), new) or []:
+            asked[approval.point] = approval
+            _record_step(store, run.id, approval.point, f"asked: {approval.payload['question']}")
+    return all(name in asked and asked[name].status == "approved" for name in due)
 
 
 # ---- budget ---------------------------------------------------------------------------
@@ -108,6 +117,8 @@ def ask_budget(store: Store, spec: GoalSpec, run: Run) -> Approval | None:
     Every budget stop is its own row, so the record shows each time the
     owner was asked and what they answered. The payload states the budget
     now and the budget after an approval; `apply_answer` sets exactly that.
+    The row and the run's `waiting_approval` status are written together
+    (Store.park). None is also returned when the run was stopped meanwhile.
     """
     cap = max_budget_usd()
     if run.budget_usd >= cap:
@@ -124,9 +135,11 @@ def ask_budget(store: Store, spec: GoalSpec, run: Run) -> Approval | None:
         "steps": run.steps,
         "max_steps": run.max_steps,
     }
-    approval = store.create_approval(run.id, "budget", "budget", payload)
+    parked = store.park(run.id, ("running",), [("budget", "budget", payload)])
+    if not parked:
+        return None
     _record_step(store, run.id, "budget", question)
-    return approval
+    return parked[0]
 
 
 # ---- answers --------------------------------------------------------------------------
@@ -151,7 +164,7 @@ def apply_answer(store: Store, approval_id: int, reply: str, *, client: str,
         return approval
     if approval.kind not in ("budget", "point"):
         raise ApprovalError(f"A {approval.kind!r} approval cannot be answered yet: delivery is not built.")
-    if not run.unfinished:
+    if run.status not in OPEN_STATUSES:
         raise ApprovalError(f"Run {run.id} is {run.status}; there is nothing left to approve.")
     approved = reply == APPROVE
     decision: Any = None if items is None else {"items": list(items)}
@@ -166,11 +179,11 @@ def apply_answer(store: Store, approval_id: int, reply: str, *, client: str,
             # Exactly the figure the owner was shown, and never above the cap
             # as it is now.
             new_budget = min(float(approval.payload["new_budget_usd"]), max_budget_usd())
-            store.update_run_if(run.id, UNFINISHED_STATUSES, budget_usd=max(new_budget, run.budget_usd))
+            store.update_run_if(run.id, OPEN_STATUSES, budget_usd=max(new_budget, run.budget_usd))
     else:
         reason = REASON_BUDGET if approval.kind == "budget" else REASON_POINT_REFUSED
         # The records saved so far stay; only the run ends.
-        store.update_run_if(run.id, UNFINISHED_STATUSES, status="not_done", reason=reason,
+        store.update_run_if(run.id, OPEN_STATUSES, status="not_done", reason=reason,
                             finished_at=time.time())
     decided = store.get_approval(approval.id)
     assert decided is not None
