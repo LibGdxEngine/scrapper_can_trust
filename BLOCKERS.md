@@ -16,6 +16,13 @@ The catalog entries for `treg.google.serp.maps`, `treg.web.search`, `treg.web.ex
 
 `.env` holds `ANTHROPIC_API_KEY`, `TAVILY_API_KEY` and `BROWSERBASE_API_KEY` only. The OpenRouter chat, image and video adapters and the treg adapter are therefore tested against mock transports and recorded-shape fixtures only; none had a live confirmation call.
 
+### B3. Two channel limits could not be verified on an official page (found in M4)
+
+- Facebook post, 63206 characters: Meta's own page and feed reference state no limit; the number comes from a 2011 news report.
+- LinkedIn message, 8000 characters: no LinkedIn help page states it; the number comes from a third-party page.
+- What was done: both are in `marketing/goals/channels.py` with `verified=False`. They are upper bounds far above what the goals write (a first-contact message is a few hundred characters), so a wrong value cannot make a goal send an over-long text in practice.
+- What the owner can do: nothing is needed now; correct the numbers in `channels.py` if a platform publishes one.
+
 ## Closed
 
 (none yet)

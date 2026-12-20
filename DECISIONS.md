@@ -50,6 +50,32 @@ Newest section last. API notes are at the end.
 - **`tests/test_ground.py` treats `TOKEN` but not `TOKENS` as a secret name**, so `GOAL_MAX_TOKENS=4096` can be shown in `.env.example`.
 - **Risk 15 did not happen:** a deep agent compiles with a `ChatOpenRouter` model.
 
+## M3 Business Profile (2026-12-20)
+
+- **The three new intake questions (business name, output language, colours and visual style) are optional in the intake form.** The existing web intake test posts without them and must pass unchanged. A goal run needs them: the profile reports them as missing, and the web page and the terminal say so after saving.
+- **Required for a goal run:** company, offer, audience, tone, language, region.
+- **Which answers feed which field:** company from `business_name`; offer from `offer`, `price`, `model`, `difference`; audience from `buyers`, `decider`, `cycle`, `problems`, `objections`, `where`; tone from `voice`; region from `country` plus `city`; `words_to_use` / `words_to_avoid` from `use` / `avoid` (split on commas, Arabic commas, semicolons and new lines); `never_say` from `never` (split only on semicolons and new lines, because a claim is a sentence with commas); "none", "لا يوجد" and the like mean an empty list.
+- **Language:** `output_language` first; if empty, the first recognised language among the customers' languages. A language name in English or in its own script maps to a code; the typed text is kept as `language_variant` when it says more ("Egyptian Arabic"). An unknown language is kept as typed and marked as not checkable, never guessed.
+- **`profile_block` does not reuse `brand_block`.** That helper names `/brand.md` and defuses only its own tag; changing it would change the three existing agents' prompts. The new block has its own tag, defuses opening and closing tags of both names, and puts each value on one line so a field cannot fake another field.
+- **`run_intake(workspace, store=None)` without a store writes only `brand.md`.** An existing test calls it that way, and a default store would write to the real database. `main()` always passes the store.
+- **A hand-written `brand.md` is not parsed into fields.** With no stored answers the profile is empty and every required field is reported missing, with a message to run the intake.
+
+## M4 Goal registry (2026-12-20)
+
+- **`suggest` has the effect `read`, not `spend`.** It calls Google's public autocomplete with no key and no bill; marking it `spend` would reserve budget for a free call. `search` and `extract` (Tavily) are `spend`; `ask_human` is `local`.
+- **There is no effect value for sending or publishing**, so a sender cannot be registered as a tool.
+- **Channel limits** (read 2026-12-20; counted in Python code points, which is not exactly how X and TikTok count):
+  - Instagram post 2200, LinkedIn post 3000, X post 280, TikTok post 2200, WhatsApp message 4096: each from the platform's own help or developer page.
+  - Facebook post 63206 and LinkedIn message 8000: **not verified** on an official page (see BLOCKERS.md B3).
+  - Email subject 70 and email body 1500 are house rules, not platform limits.
+- **Lead record field names are fixed in `channels.py`:** `company`, `website`, `region`, and `contacts` as a list of `{type, value, listed_on}`.
+- **Lead key:** normalised website domain; for a platform host the host plus the page path (`linkedin.com/company/acme`, `facebook.com/<page>`, `profile.php?id=N` keeps the id), with mobile and alias hosts folded; with no URL, `name:<normalised name>|<normalised region>`.
+- **Contact rules:** a role word is accepted as the whole local part of an email or as its first token (`booking.cairo@`); Arabic-market transliterations are in the role list; on free-mail domains only the company-name or domain-label rule applies; every contact needs an http(s) `listed_on`; `linkedin.com/in/` is refused.
+- **Spec rules:** `requires` and `select` are set together; a `map` goal declares no subagents and needs `item.parent_field`; at most one `Deliver` point; item kinds are unique across goals; lambdas and nested functions are refused anywhere in a spec, because `spec_hash` hashes callables by qualified name.
+- **`spec_hash` ignores title, description and todo**, and does not see a change inside a function body. A changed prompt, limit, tool list, item schema or criterion parameter changes it.
+- **`matches_language` answers "cannot check" for a Latin text with no stop word** (a bare brand name). In the language criterion one wrong record fails the check; otherwise one undecidable record makes it `not_checked`, which counts as not passed.
+- **`NoPlaceholder` also fails a markdown link `[text](url)` in a message body.** Accepted: messages are plain text.
+
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
 ### treg.to

@@ -9,14 +9,17 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 
 - **M0 Ground work** (2026-12-20). Branch, `pyproject.toml` (ruff, mypy), `requirements-dev.txt`, `.env.example`, network guard and sentinel keys in `tests/conftest.py`, `tests/test_ground.py`, API notes in DECISIONS.md, B1 and B2 in BLOCKERS.md.
 
+- **M1 Storage** (2026-12-20). `marketing/core/store.py`, migrations 001 and 002, `tests/test_store.py` (44 tests). Commits 6f39bc2, dbd7fc3.
+- **M2 Provider layer** (2026-12-20). `marketing/providers/` (llm, prices, treg, image, video), tracker costs and reservations, `langchain-openrouter==0.3.0`. 92 tests. Commit 7c86848.
+- **M3 Business Profile** (2026-12-20). `marketing/core/profile.py`, three intake questions, store + `brand.md` from the same answers. 45 tests. Commit 0783b49.
+- **M4 Goal registry** (2026-12-20). `marketing/goals/spec.py`, `registry.py`, `criteria.py` (27 criteria), `channels.py`, `marketing/core/text.py`, tool effects. 115 tests. Commit b0590e2.
+
 ## In progress
 
-- **M1 Storage**, **M2 Provider layer** and **M4 Goal registry** (they touch separate files and are built side by side; M3 follows M1).
+- **M5 Goal runner** (then M6 on the same code).
 
 ## Next
 
-- M3 Business Profile
-- M5 Goal runner
 - M6 Approval gate and outbox
 - M7 Terminal surface
 - M8 Goal 1: find leads
@@ -31,6 +34,7 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 ## Checks last run
 
 - Baseline on `main` (2026-12-20): `pytest tests -q` 334 passed.
+- After M1 to M4 (commit d3fe45a): `pytest tests -q` 639 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 15 source files"; `omc ralph verify` exit 0.
 - After M0: `pytest tests -q` 345 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 2 source files"; `omc ralph verify` clean against the baseline.
 
 ## Live calls made
