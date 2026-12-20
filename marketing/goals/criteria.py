@@ -674,6 +674,16 @@ OPT_OUT_PHRASES: dict[str, tuple[str, ...]] = {
            "ne vous contacterai plus", "ne vous recontacterons plus"),
     "de": ("abmelden", "abbestellen", "nicht mehr erhalten", "antworten sie mit stop",
            "nicht erneut kontaktieren", "keine weiteren nachrichten"),
+    "es": ("darse de baja", "cancelar la suscripción", "cancelar suscripción", "no quieres recibir",
+           "no desea recibir", "responde stop", "responda stop", "no volveré a escribirte",
+           "no volveremos a escribirte", "no te escribiré más"),
+    "it": ("annullare l'iscrizione", "disiscriverti", "disiscriversi", "non vuoi più ricevere",
+           "non desideri più ricevere", "rispondi stop", "rispondi con stop", "non ti scriverò più"),
+    "pt": ("cancelar a inscrição", "cancelar inscrição", "descadastrar", "não quer mais receber",
+           "não deseja receber", "responda stop", "não escreverei mais"),
+    "nl": ("uitschrijven", "afmelden", "niet meer ontvangen", "geen berichten meer", "antwoord stop",
+           "antwoord met stop", "ik schrijf je niet meer"),
+    # No "tr": an opt-out phrase is not written here unless it is certain to be natural and correct.
 }
 
 

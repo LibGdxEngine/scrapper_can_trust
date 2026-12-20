@@ -23,15 +23,111 @@ _ARABIC_LETTER = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uF
 # them would make an Arabic message with a link look English.
 _LATIN_NOISE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+|`[^`]*`")
 
-# The stop-word method of tests/checks.py, copied here (not imported: the
-# application must not depend on the test folder). A text is the language whose
-# list it hits most.
-STOPWORDS: dict[str, frozenset[str]] = {
-    "en": frozenset({"the", "and", "of", "to", "is", "for", "with", "are", "not"}),
-    "de": frozenset({"und", "der", "die", "das", "nicht", "ist", "mit", "für", "ein"}),
-    "fr": frozenset({"le", "la", "les", "et", "des", "est", "pour", "une", "pas"}),
+# Stop words per language: very common function words (articles, pronouns,
+# prepositions, conjunctions, auxiliaries, common adverbs). Content words are
+# left out on purpose, so a business name or a product never decides a language.
+# Words several lists share ("in", "on", "die", "est", "no") are kept in every
+# list they belong to: the scoring below halves, thirds, ... their weight, so
+# a shared word alone cannot decide. Elided forms are written with the
+# apostrophe ("l'", "qu'", "dell'"); contractions whole ("don't").
+_STOPWORD_TEXT: dict[str, str] = {
+    "en": """the a an and or but of to in on at by for with from as is are was were be been am it its
+        this that these those i you he she we they me him her us them my your his our their not no
+        do does did have has had will would can could should may might must what which who when where
+        why how if then than so such there here about into over after before between through also
+        very just more most some any all each other only same too up out again because while during
+        under until without within across don't it's isn't we're they're you're i'm can't won't that's
+        there's i'll we'll you'll let's both every few still now""",
+    "de": """der die das den dem des ein eine einen einem einer eines und oder aber nicht kein keine
+        ist sind war waren sein wird werden wurde wurden hat haben hatte kann können muss müssen soll
+        will wollen ich du er sie es wir ihr mich mir dich dir ihn ihm uns euch ihnen mein meine dein
+        unser unsere ihre in im an auf aus bei mit nach von vom zu zum zur für über unter um durch
+        gegen ohne bis seit als wie wenn dass weil ob auch noch nur schon sehr mehr hier dort da so
+        dann doch immer wieder alle diese dieser dieses jetzt heute""",
+    "fr": """le la les l' un une des du de d' et ou mais donc car ni que qu' qui quoi dont où ce cet cette
+        ces c' c'est ceci mon ma mes ton ta tes son sa ses notre nos votre vos leur leurs je j' tu il
+        elle on nous vous ils elles me m' te t' se s' lui y en ne n' pas plus jamais rien très bien
+        aussi encore déjà toujours tout tous toute toutes comme comment pourquoi quand si alors puis
+        avec sans pour par sur sous dans chez vers entre depuis pendant avant après est sont était
+        étaient être suis es sommes êtes a ont avoir ai avons avez peut peuvent faire ici là cela ça
+        mieux""",
+    "es": """el la los las un una unos unas lo al del de y e o u pero sino que quien quienes cuyo cual
+        cuales cuando donde como porque si no ni ya muy más menos también tampoco aquí allí ahí ahora
+        siempre nunca todo todos toda todas otro otros mismo cada este esta esto estos estas ese esa
+        eso esos esas aquel mi mis tu tus su sus nuestro nuestra nuestros nuestras yo tú él ella usted
+        ustedes nosotros nosotras vosotros ellos ellas me te se nos os le les en a con sin por para
+        sobre entre hasta desde hacia durante contra según es son soy eres somos está están estoy
+        estamos era eran fue fueron ser estar ha han he hemos hay había tiene tienen tengo tenemos tener
+        puede pueden podemos queremos quiero hacer hace bien así solo sólo mucho muchos mucha muchas
+        poco tan tanto antes después qué quién cómo cuándo dónde cuál""",
+    "pt": """o a os as um uma uns umas ao aos à às do da dos das no na nos nas num numa de em e ou mas que
+        quem qual quais cujo quando onde como porque porquê se não nem já muito muitos muita muitas
+        mais menos também aqui ali lá agora sempre nunca tudo todo todos toda todas outro outros outra
+        mesmo próprio própria próprios próprias cada este esta isto estes estas esse essa isso esses essas
+        aquele meu minha meus minhas
+        teu tua seu sua seus suas nosso nossa nossos nossas eu tu ele ela você vocês nós eles elas me
+        te lhe lhes com sem por para pra sobre entre até desde durante contra segundo é são sou és
+        somos está estão estou estamos era eram foi foram ser estar há houve tem têm tenho ter pode
+        podem fazer faz bem assim só pouco tão tanto após ainda depois antes""",
+    "it": """il lo la i gli le l' un uno una un' di del dello della dei degli delle dell' a al allo alla
+        ai agli alle all' da dal dallo dalla dai dagli dalle in nel nello nella nei negli nelle nell'
+        con su sul sullo sulla sui per tra fra e ed o ma però anche né che chi cui quale quali quando
+        dove come perché se non più meno molto molti molta molte poco tanto già ancora sempre mai solo
+        soltanto qui qua lì là ora adesso oggi tutto tutti tutta tutte altro altri altra stesso ogni
+        questo questa questi queste quello quella mio mia miei mie tuo tua suo sua suoi sue nostro
+        nostra nostri nostre vostro vostra loro io tu lui lei noi voi essi mi ti si ci vi ne è sono
+        sei siamo siete era erano fu essere ho hai ha abbiamo avete hanno avere c'è può possono fare
+        fa bene così dopo prima senza sopra sotto verso dentro fuori quindi dunque mentre perciò
+        oppure d' c'""",
+    "nl": """de het een en of maar want dat die dit deze wat wie welke waar wanneer hoe waarom als dan
+        omdat terwijl toen zodat ook nog wel niet geen nooit altijd nu hier daar er zo zeer heel veel
+        meer minder weinig te erg ik jij je u hij zij ze wij we jullie hen hun mij me jou hem haar ons
+        onze mijn jouw zijn uw van in op aan bij met naar voor uit over onder door tussen tot tegen
+        zonder na om sinds is ben bent was waren wordt worden werd werden heeft hebben had hadden kan
+        kunnen moet moeten zal zullen wil willen mag mogen doen gaan""",
+    "tr": """ve veya ama fakat ancak çünkü cunku ki ile için icin gibi kadar daha çok cok az bir bu şu o
+        bunu şunu onu bunlar şunlar onlar ben sen biz siz beni seni bizi sizi benim senin bizim sizin
+        onun onların bana sana ona bize size onlara ne nasıl neden niçin nerede nereye kim kime hangi
+        kaç mi mı mu mü değil degil yok var evet hayır da de hem hiç her tüm bütün bazı başka diğer
+        aynı sadece yalnızca bile artık hâlâ şimdi sonra önce bugün yarın dün burada orada üzerinde
+        uzerinde altında içinde arasında hakkında hakkinda tarafından göre rağmen karşı olarak olan
+        oldu olur olmak olacak olduğu etmek yapmak ise eğer belki zaten yine tekrar hemen gerek lazım
+        olmadan ediyor ediyoruz yapıyor yapıyoruz kendi bunun şunun buna buraya oraya böyle şöyle öyle""",
 }
-_LATIN_WORD = re.compile(r"[a-zàâçéèêëîïôûùüÿœäöß]+")
+STOPWORDS: dict[str, frozenset[str]] = {
+    lang: frozenset(words.split()) for lang, words in _STOPWORD_TEXT.items()
+}
+
+# word -> {language: weight}. A word that is in k lists weighs 1/k in each of
+# them, so a word that two languages share counts half for both and cannot
+# decide between them; a word only one language has counts in full.
+_WORD_WEIGHTS: dict[str, dict[str, float]] = {}
+for _lang, _words in STOPWORDS.items():
+    for _word in _words:
+        _WORD_WEIGHTS.setdefault(_word, {})[_lang] = 0.0
+for _word, _langs in _WORD_WEIGHTS.items():
+    for _lang in _langs:
+        _langs[_lang] = 1 / len(_langs)
+
+# A word (letters in any script, so "café" and "ağır" stay whole), optionally with
+# one apostrophe part ("l'entreprise", "don't").
+_LATIN_WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?")
+
+# Deciding needs at least one word's worth of evidence and a lead of half a word
+# over the runner-up; anything closer is a tie, and a tie is "cannot decide".
+_MIN_SCORE = 1.0
+_MIN_LEAD = 0.5
+
+# Letters the Arabic script uses for Persian and Urdu and Arabic does not:
+# pe, che, zhe, gaf, keheh, Farsi yeh, yeh barree, noon ghunna, tteh, ddal, rreh,
+# heh goal, heh doachashmee. A Persian or Urdu text is full of them; an Arabic
+# text has one at most, in a loan name.
+_PERSO_URDU_LETTER = frozenset("پچژگکیےںٹڈڑہھ")
+# Share of the Arabic-script letters, and the least number of them, that make
+# a text Persian or Urdu and not Arabic. One letter in a name must not flip
+# an Arabic text; a Persian sentence has them in about every eighth letter.
+_PERSO_URDU_SHARE = 0.10
+_PERSO_URDU_MIN = 2
 
 # Languages this module can check. Any other code is "cannot check", never a guess.
 CHECKABLE_LANGUAGES: frozenset[str] = frozenset({"ar", *STOPWORDS})
@@ -41,6 +137,11 @@ _LANGUAGE_NAMES = {
     "arabic": "ar", "العربية": "ar", "عربي": "ar",
     "english": "en", "french": "fr", "français": "fr", "francais": "fr",
     "german": "de", "deutsch": "de",
+    "spanish": "es", "español": "es", "espanol": "es", "castellano": "es",
+    "italian": "it", "italiano": "it",
+    "portuguese": "pt", "português": "pt", "portugues": "pt",
+    "dutch": "nl", "nederlands": "nl",
+    "turkish": "tr", "türkçe": "tr", "turkce": "tr",
 }
 
 
@@ -65,30 +166,72 @@ def arabic_share(text: str) -> float:
     return arabic / len(letters)
 
 
+def _perso_urdu_share(text: str) -> tuple[int, float]:
+    """(count, share) of Persian / Urdu letters among the Arabic-script letters of `text`."""
+    text = _LATIN_NOISE.sub(" ", text)
+    arabic = [c for c in text if _ARABIC_LETTER.match(c)]
+    if not arabic:
+        return 0, 0.0
+    count = sum(1 for c in arabic if c in _PERSO_URDU_LETTER)
+    return count, count / len(arabic)
+
+
 def is_arabic(text: str) -> bool:
-    """True when the text is written in Arabic script.
+    """True when the text is written in Arabic, not only in the Arabic script.
 
     The threshold is the one tests/checks.py uses (Arabic letters more than half
     the Latin ones, i.e. more than a third of all letters), so an Arabic
     sentence with a Latin brand name, a URL or digits still counts as Arabic.
+    Persian and Urdu share the script and would pass that test, so a text whose
+    Arabic-script letters are at least a tenth Persian / Urdu letters (and at
+    least two of them) is not Arabic. A share, not a single letter: an Arabic
+    text with a Persian loan name keeps its verdict.
     """
-    return arabic_share(text) > 1 / 3
+    if arabic_share(text) <= 1 / 3:
+        return False
+    count, share = _perso_urdu_share(text)
+    return not (count >= _PERSO_URDU_MIN and share >= _PERSO_URDU_SHARE)
+
+
+def _scores(text: str) -> dict[str, float]:
+    """Stop-word score per language: the summed weight of the words of `text` found in its list."""
+    text = unicodedata.normalize("NFC", _LATIN_NOISE.sub(" ", text))
+    # "İ".lower() is "i" + a combining dot, which would split the word.
+    text = text.lower().replace("i\u0307", "i").replace("\u2019", "'")
+    scores = dict.fromkeys(STOPWORDS, 0.0)
+    for word in _LATIN_WORD.findall(text):
+        parts = [word]
+        if "'" in word and word not in _WORD_WEIGHTS:
+            # Elision: "l'entreprise" is "l'" + "entreprise", "qu'il" is "qu'" + "il".
+            head, _, tail = word.partition("'")
+            parts = [head + "'", tail]
+        for part in parts:
+            for lang, weight in _WORD_WEIGHTS.get(part, {}).items():
+                scores[lang] += weight
+    return scores
 
 
 def stopword_language(text: str) -> str | None:
-    """'en', 'fr' or 'de' by stop-word hits; None when no stop word is found or it is a tie."""
-    text = _LATIN_NOISE.sub(" ", text)
-    words = _LATIN_WORD.findall(text.lower())
-    scores = {lang: sum(w in sw for w in words) for lang, sw in STOPWORDS.items()}
-    best = max(scores.values())
-    if best == 0:
+    """The language whose stop words `text` hits, or None when it cannot tell.
+
+    Decision rule: every stop word found adds 1 / k to each of the k languages
+    that list it (a word only one language has counts 1, "in" or "est" counts
+    a fraction), so shared words cannot decide alone. The best language wins
+    when its score is at least 1 (one distinctive word's worth of evidence) and
+    leads the runner-up by at least 0.5. Less evidence (a brand name, a URL,
+    numbers) or a closer race (a real tie, or a mixed text) gives None; that is
+    never a pass, and never a guess.
+    """
+    scores = _scores(text)
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    (best_lang, best), (_, second) = ranked[0], ranked[1]
+    if best < _MIN_SCORE or best - second < _MIN_LEAD:
         return None
-    winners = [lang for lang, score in scores.items() if score == best]
-    return winners[0] if len(winners) == 1 else None
+    return best_lang
 
 
 def detect_language(text: str) -> str | None:
-    """'ar' by script, else 'en' / 'fr' / 'de' by stop words; None when it cannot tell."""
+    """'ar' by script, else the stop-word language (see stopword_language); None when it cannot tell."""
     if is_arabic(text):
         return "ar"
     return stopword_language(text)
@@ -98,8 +241,9 @@ def matches_language(text: str, code: str) -> bool | None:
     """Is `text` written in the language `code`?
 
     True or False when it can tell. None when it cannot: a language this module
-    has no method for (anything but ar, en, fr, de), a text with no letters, or
-    a Latin text with no stop word to go on. None is never a pass.
+    has no method for (anything outside CHECKABLE_LANGUAGES), a text with no
+    letters, or a Latin text with too little stop-word evidence (see
+    stopword_language). None is never a pass.
     """
     lang = language_code(code)
     if lang not in CHECKABLE_LANGUAGES:
@@ -108,7 +252,8 @@ def matches_language(text: str, code: str) -> bool | None:
         return None
     if lang == "ar":
         return is_arabic(text)
-    if is_arabic(text):
+    # Mostly Arabic script (Arabic, Persian, Urdu): not any of the Latin languages.
+    if arabic_share(text) > 1 / 3:
         return False
     found = stopword_language(text)
     if found is None:

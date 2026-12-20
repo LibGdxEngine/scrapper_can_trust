@@ -279,6 +279,18 @@ def test_opt_out_line_by_language():
     assert run(crit, records=[en], profile={"language": "tr"}).status == NOT_CHECKED
 
 
+@pytest.mark.parametrize(("lang", "with_phrase", "without"), [
+    ("es", "Si no quieres recibir más correos, responde STOP.", "Gracias por tu tiempo."),
+    ("it", "Per disiscriverti rispondi STOP a questo messaggio.", "Grazie per il tuo tempo."),
+    ("pt", "Para cancelar a inscrição, responda STOP.", "Obrigado pelo seu tempo."),
+    ("nl", "Wil je dit niet meer ontvangen? Antwoord STOP.", "Bedankt voor je tijd."),
+])
+def test_opt_out_line_in_the_other_checkable_languages(lang, with_phrase, without):
+    crit = OptOutLine(field="body", language=profile("language"))
+    assert run(crit, records=[rec("a", {"body": with_phrase})], profile={"language": lang}).status == PASSED
+    assert run(crit, records=[rec("b", {"body": without})], profile={"language": lang}).failing_keys == ("b",)
+
+
 def test_within_char_limit_from_channels():
     crit = WithinCharLimit(field="body", part="message")
     assert run(crit, records=[rec("a", {"channel": "whatsapp", "body": "x" * 4096})]).status == PASSED

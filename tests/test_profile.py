@@ -147,7 +147,8 @@ def test_unknown_language_is_kept_as_typed_and_cannot_be_checked():
     assert "in the language named on the Language line" in block.strip().splitlines()[-1]
     # A language the checks know is checkable; a known one they cannot read is not.
     assert profile.profile_from_answers(FULL).language_checkable
-    assert not profile.profile_from_answers({**FULL, "output_language": "Spanish"}).language_checkable
+    assert profile.profile_from_answers({**FULL, "output_language": "Spanish"}).language_checkable
+    assert not profile.profile_from_answers({**FULL, "output_language": "Persian"}).language_checkable
 
 
 def test_a_bare_code_inside_a_sentence_is_not_a_language():
