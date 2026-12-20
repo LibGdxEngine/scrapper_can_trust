@@ -112,6 +112,25 @@ Each of M1 to M4 was reviewed by an independent reviewer against its acceptance 
 - **`Toolbox` gained a cost rule per `spend` tool** (`COSTS`, `cost_of`) and per-instance extra tools (`extra=`), the seam the tests use for toy tools. A `spend` tool without a cost rule refuses to build.
 - **Known limits:** the cost of a model call in flight when the process dies is not recorded; a stop written by another process reaches a running segment within half a second; deepagents itself still writes `conversation_history/` in the client folder when it summarizes (the model's own file tools are denied).
 
+## M8 Goal 1, find leads (2026-12-20)
+
+- **`LEADS_SOURCE` defaults to `tavily`**, the key every install already has. `treg` needs `TREG_TOKEN`; an unknown value is an error naming both options.
+- **Pages are read with the existing Tavily `extract` tool.** No treg page-read tool was added, so `TAVILY_API_KEY` is needed with either source.
+- **A record with an invalid contact is refused, not trimmed.** The save tool answers "Not saved" and names each refused contact and why. A silently trimmed record would differ from what the agent believes it saved.
+- **One agent, no subagent.** A per-business contact finder would about double the model calls and hold no rule the save tool does not already hold.
+- **The lead key uses the website** (domain, or the platform page), else name plus region. The Maps listing URL is the source of the record, not its key.
+- **Cost of `find_businesses`:** reserved at the dearer of the two sources (two Tavily credits); charged at what the source reported (treg's cost header, or the Tavily credit rule).
+- **Limits:** `max_steps = 220`, `budget_usd = 3.0`, `budget_step_usd = 2.0`, `max_rounds = 2`. The arithmetic is in a comment in `marketing/goals/definitions/find_leads.py`: about 3.2 model calls per lead; about $1.70 for 10 leads at the default model's price; a run for 50 leads asks for more budget at $3, $5 and $7.
+- **Lead record fields:** `company`, `website`, `region`, `contacts` (`type`, `value`, `listed_on`), `source_url`, `why_fit`, `category`, `about`, `language`, `open_points`.
+- **Saving the same key again in one run updates the stored record** (the plan's upsert). A second business on the same domain therefore replaces the first one's data; the key rule treats one domain as one business.
+
+Foundation defects found by this goal (the "goals are data" check), each fixed outside the goal's own commit:
+
+- **A guard test pinned the set of paid tools to `search` and `extract`**, so any goal that added a paid tool broke it. Fixed in commit 709603d: the test checks that every paid tool has a cost rule.
+- **The runner gave a goal's tools no way to receive a provider client** (only `image_provider`), so the treg client could not be handed in on a mock transport. Being fixed with a `services` argument on the runner.
+- **A goal had no place for a configuration check before a run starts.** `find_leads` put "treg needs a token" into its inputs model, which made a configuration problem look like a bad form field. Being fixed with a `preflight` function on the goal spec.
+- **Language detection was too weak for real text:** the English stop-word list had 9 words, so a natural short sentence could be "cannot decide", and a profile in any language but Arabic, English, French or German could never end `done`. Being fixed in `marketing/core/text.py` (larger lists, five more languages). The rule that "cannot check" is not a pass stays.
+
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
 ### treg.to

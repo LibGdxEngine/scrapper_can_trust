@@ -14,7 +14,8 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 - **M3 Business Profile** (2026-12-20). `marketing/core/profile.py`, three intake questions, store + `brand.md` from the same answers. 45 tests. Commit 0783b49.
 - **M4 Goal registry** (2026-12-20). `marketing/goals/spec.py`, `registry.py`, `criteria.py` (27 criteria), `channels.py`, `marketing/core/text.py`, tool effects. 115 tests. Commit b0590e2.
 
-- **M5 Goal runner** (2026-12-20). `marketing/goals/runner.py`, `ledger.py`, `guard.py`, `agents.py`, `items.py`, `gate.py`, `export.py`, `marketing/tools/metering.py`. 90 tests, 20 mutation checks. Commit cbba8f3. Independent review pending.
+- **M5 Goal runner** (2026-12-20). `marketing/goals/runner.py`, `ledger.py`, `guard.py`, `agents.py`, `items.py`, `gate.py`, `export.py`, `marketing/tools/metering.py`. 90 tests, 20 mutation checks. Commit cbba8f3. Independently reviewed and approved; its four follow-up items are being fixed with M6.
+- **M8 Goal 1, find leads** (2026-12-20). `marketing/goals/definitions/find_leads.py`, `marketing/tools/leads.py`. 34 tests. Commit 3754b45. Two foundation seams it needs (runner `services`, spec `preflight`) and wider language detection are in progress; independent review after they land.
 - **Independent review of M0 to M4** (2026-12-20). All five approved. M3 and M4 were first rejected and fixed (commits 456ce7e, 749fc39, eca8122); M2's cost findings were fixed in 23e132b. Details in DECISIONS.md, "Review fixes after M1 to M4".
 
 ## In progress
