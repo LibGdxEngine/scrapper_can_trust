@@ -8,10 +8,16 @@ Marketing agents built on `deepagents` / LangGraph with Claude models. Each agen
 
 ## Commands
 
-Windows, PowerShell, virtualenv in `.venv` (Python 3.15). There is no build step and no linter config.
+Windows, PowerShell, virtualenv in `.venv` (Python 3.15). There is no build step.
 
 ```powershell
 .venv\Scripts\python.exe -m pip install -r requirements.txt   # versions are pinned
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt   # ruff and mypy
+
+# Lint and types (configured in pyproject.toml). mypy checks only the modules
+# listed under [tool.mypy] files; add a new module there when you create it.
+.venv\Scripts\python.exe -m ruff check .
+.venv\Scripts\python.exe -m mypy
 
 # Offline tests: no API calls, dummy keys set in tests/conftest.py (~1 minute)
 .venv\Scripts\python.exe -m pytest tests -q
@@ -117,3 +123,6 @@ All settings are environment variables read at import time, each documented wher
 - Offline tests replace the model with `GenericFakeChatModel` subclasses and the network with `httpx.MockTransport`. They test wiring: which tools, prompts, permissions and limits each agent is built with. A change to `build_agent`, the workspace rules or the limits needs a matching test there.
 - Docstrings and comments state why a rule exists (often a specific deepagents or Windows behaviour). Keep that reasoning next to the code when you change it.
 - `clients/`, `output/`, `chrome-profile*/`, `web.db`, `tests/results/` and `tests/.tool_cache/` are runtime data and are git-ignored.
+- Offline tests cannot reach the network: an autouse fixture in `tests/conftest.py` fails any test that connects to a non-loopback address, and force-sets sentinel values for `OPENROUTER_API_KEY` and `TREG_TOKEN`.
+- Every environment variable the code reads is listed in `.env.example`; `tests/test_ground.py` fails when one is missing. Read env names as literals (`os.getenv("NAME", ...)`), or that test cannot see them.
+- Files that existed before `pyproject.toml` keep per-file lint ignores there and are not edited for lint. New files get the full rule set.
