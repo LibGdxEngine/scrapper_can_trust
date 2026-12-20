@@ -219,11 +219,22 @@ class RunTracker(BaseCallbackHandler):
                       output_model: str | None = None) -> None:
         usage = getattr(msg, "usage_metadata", None)
         reported = _reported_cost(msg.response_metadata or {})
-        if not usage and reported is None:
-            return
-        usage = usage or {}
         model = ((msg.response_metadata or {}).get("model_name") or output_model
                  or (requested.split(":", 1)[1] if requested else None) or "unknown")
+        if not usage and reported is None:
+            # The provider said nothing about tokens or cost, so this call
+            # cannot be priced from any source. It is recorded as unpriced,
+            # not skipped: a goal run stops on unpriced_calls, and a call that
+            # left no trace at all would have passed as free. The token table
+            # and the total are not touched (there is nothing to add), so the
+            # older agents' sums are what they were.
+            with self._lock:
+                self.unpriced.add(requested or model)
+                self.calls.append(CallCost(agent=agent, model=model, requested=requested, cost_usd=0.0,
+                                           priced=False, source="none"))
+                self.unpriced_calls += 1
+            return
+        usage = usage or {}
         details = usage.get("input_token_details") or {}
         cache_read = details.get("cache_read") or 0
         write_1h = details.get("ephemeral_1h_input_tokens") or 0

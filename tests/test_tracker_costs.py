@@ -93,6 +93,27 @@ def anthropic_reply(name: str) -> LLMResult:
     return LLMResult(generations=[[ChatGeneration(message=msg)]])
 
 
+def test_call_without_usage_or_cost_is_recorded_as_unpriced():
+    """A reply that says nothing about tokens or cost must not pass as a free call."""
+    tracker = RunTracker()
+    tracker.on_chat_model_start({}, [[]], run_id="r1",
+                                metadata={"ls_provider": "anthropic", "ls_model_name": "claude-haiku-5-5"})
+    silent = LLMResult(generations=[[ChatGeneration(message=AIMessage(content="hi"))]])
+    tracker.on_llm_end(silent, run_id="r1")
+    (call,) = tracker.calls
+    assert not call.priced and call.source == "none" and call.cost_usd == 0.0
+    assert call.requested == "anthropic:claude-haiku-5-5" and call.model == "claude-haiku-5-5"
+    assert tracker.unpriced_calls == 1 and "anthropic:claude-haiku-5-5" in tracker.unpriced
+    # Nothing is added to the token table or the total: older agents' sums stay as they were.
+    assert dict(tracker.usage) == {} and tracker.total_cost() == 0.0
+    # A call with usage and a known price is priced exactly as before.
+    tracker.on_chat_model_start({}, [[]], run_id="r2",
+                                metadata={"ls_provider": "anthropic", "ls_model_name": "claude-haiku-5-5"})
+    tracker.on_llm_end(anthropic_reply("claude-haiku-5-5"), run_id="r2")
+    assert tracker.calls[-1].priced and tracker.calls[-1].cost_usd == pytest.approx(0.10)
+    assert tracker.unpriced_calls == 1 and tracker.total_cost() == pytest.approx(0.10)
+
+
 def test_requested_spec_beats_the_response_name():
     tracker = RunTracker()
     tracker.on_chat_model_start({}, [[]], run_id="r1",

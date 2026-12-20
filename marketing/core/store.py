@@ -493,6 +493,36 @@ class Store:
             raise LookupError(f"no goal run {run_id}")
         return Run.from_row(row)
 
+    def update_run_if(self, run_id: int, statuses: Iterable[str], **fields: Any) -> Run | None:
+        """`update_run`, but only while the run's status is one of `statuses`.
+
+        Returns the updated run, or None when the status was another one (the
+        row is then left as it is). Check and write are one statement, so two
+        writers cannot both win: a runner that finishes a segment must not
+        overwrite the `stopped` another process wrote meanwhile, and two
+        `stop` calls must not both report that they stopped the run.
+        """
+        if not fields or set(fields) - self.RUN_FIELDS:
+            raise ValueError(f"bad run fields: {sorted(fields)}")
+        if "status" in fields and fields["status"] not in RUN_STATUSES:
+            raise ValueError(f"bad run status: {fields['status']!r}")
+        clause, wanted = _in("status", statuses)
+        values = [_dump(v) if k in self._JSON_RUN_FIELDS else v for k, v in fields.items()]
+        sets = ", ".join(f"{k}_json = ?" if k in self._JSON_RUN_FIELDS else f"{k} = ?" for k in fields)
+        try:
+            with self._write() as db:
+                row = db.execute(
+                    f"UPDATE goal_runs SET {sets}, updated_at = ? WHERE id = ? AND {clause} RETURNING *",
+                    (*values, time.time(), run_id, *wanted)).fetchone()
+        except sqlite3.IntegrityError as exc:
+            if "goal_runs.client, goal_runs.goal" not in str(exc):
+                raise
+            run = self.get_run(run_id)
+            assert run is not None
+            existing = self._unfinished_id(run.client, run.goal)
+            raise UnfinishedRunExists(run.client, run.goal, existing) from exc
+        return Run.from_row(row) if row else None
+
     def list_runs(self, *, client: str | None = None, goal: str | None = None,
                   statuses: Iterable[str] | None = None, limit: int | None = None) -> list[Run]:
         """Newest first."""

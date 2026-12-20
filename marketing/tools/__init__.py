@@ -7,6 +7,9 @@ from marketing.tools.files import make_read_spreadsheet
 from marketing.tools.human import ask_human
 from marketing.tools.keywords import google_suggest
 from marketing.tools.links import make_check_links
+from marketing.tools.metering import TAVILY_EXTRACT, TAVILY_SEARCH, ToolCost, ToolDef, report_cost
+
+__all__ = ["ToolCost", "ToolDef", "Toolbox", "report_cost"]
 
 
 class Toolbox:
@@ -16,6 +19,12 @@ class Toolbox:
         root: the client folder the agent sees as "/".
         wrap: optional function applied to the paid / network tools
             (search, extract, suggest), e.g. a disk cache in tests.
+        extra: tools of this instance only, name -> ToolDef (tools/metering.py).
+            Tests register toy tools here; a name already in the Toolbox is
+            refused, so an extra can never replace a real tool.
+        services: what a tool builder may need besides the folder. The goal
+            runner fills it for each run: "store", "client", "goal", "run_id",
+            "run_dir" (the run's export folder) and "image_provider".
     """
 
     WRAPPED = {"search", "extract", "suggest"}
@@ -37,9 +46,19 @@ class Toolbox:
         "check_links": "read",        # free HTTP requests to check report links
     }
 
-    def __init__(self, root: Path, wrap=None):
+    # The cost rule of every spend tool, required like its effect: a goal run
+    # reserves the estimate before the call and refuses the call when the
+    # budget cannot carry it (goals/guard.py). A spend tool without a rule
+    # could not be refused, so the Toolbox refuses to exist with one.
+    COSTS = {
+        "search": TAVILY_SEARCH,
+        "extract": TAVILY_EXTRACT,
+    }
+
+    def __init__(self, root: Path, wrap=None, *, extra=None, services=None):
         self.root = Path(root)
         self.wrap = wrap or (lambda t: t)
+        self.services = dict(services or {})
         self._builders = {
             "search": web.make_search,  # one instance shared by all agents
             "extract": web.make_extract,
@@ -52,6 +71,21 @@ class Toolbox:
         missing = set(self._builders) - set(self.EFFECTS)
         if missing:
             raise RuntimeError(f"Tools without an effect in Toolbox.EFFECTS: {', '.join(sorted(missing))}")
+        self._effects = dict(self.EFFECTS)
+        self._costs = dict(self.COSTS)
+        for name, definition in (extra or {}).items():
+            if name in self._builders:
+                raise RuntimeError(f"Extra tool {name!r} has the name of an existing tool")
+            if definition.effect not in self.EFFECT_VALUES:
+                raise RuntimeError(
+                    f"Extra tool {name!r} has no effect (one of {', '.join(self.EFFECT_VALUES)})")
+            self._builders[name] = lambda definition=definition: definition.build(self)
+            self._effects[name] = definition.effect
+            if definition.cost is not None:
+                self._costs[name] = definition.cost
+        unmetered = sorted(n for n in self._builders if self._effects[n] == "spend" and n not in self._costs)
+        if unmetered:
+            raise RuntimeError(f"Spend tools without a cost rule in Toolbox.COSTS: {', '.join(unmetered)}")
 
     @classmethod
     def names(cls) -> frozenset[str]:
@@ -64,6 +98,16 @@ class Toolbox:
         if name not in cls.EFFECTS:
             raise KeyError(f"Tool {name!r} has no effect in Toolbox.EFFECTS")
         return cls.EFFECTS[name]
+
+    def effect_of(self, name: str) -> str:
+        """The effect of a tool of THIS toolbox, its extra tools included. KeyError if unknown."""
+        if name not in self._effects:
+            raise KeyError(f"Tool {name!r} has no effect in this Toolbox")
+        return self._effects[name]
+
+    def cost_of(self, name: str) -> ToolCost | None:
+        """The cost rule of a spend tool of this toolbox; None for a tool that costs nothing."""
+        return self._costs.get(name)
 
     def get(self, *names: str) -> list:
         """Return the named tools, building each one once."""
