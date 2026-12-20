@@ -526,7 +526,10 @@ def test_toolbox_refuses_a_spend_tool_without_a_cost_rule(tmp_path, monkeypatch)
 def test_every_spend_tool_has_a_cost_rule_and_tavily_follows_the_credit_price(tmp_path, monkeypatch):
     toolbox = Toolbox(tmp_path)
     spend = {name for name, effect in Toolbox.EFFECTS.items() if effect == "spend"}
-    assert spend == set(Toolbox.COSTS) == {"search", "extract"}
+    # Every paid tool has a cost rule and nothing else does. The set itself is
+    # not pinned: a goal may add a paid tool with its effect and cost entries.
+    assert spend == set(Toolbox.COSTS)
+    assert {"search", "extract"} <= spend
     assert toolbox.cost_of("suggest") is None
     search, extract = toolbox.cost_of("search"), toolbox.cost_of("extract")
     monkeypatch.setattr(tracker_module, "TAVILY_USD_PER_CREDIT", 0.01)
