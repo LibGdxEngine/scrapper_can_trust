@@ -76,6 +76,24 @@ Newest section last. API notes are at the end.
 - **`matches_language` answers "cannot check" for a Latin text with no stop word** (a bare brand name). In the language criterion one wrong record fails the check; otherwise one undecidable record makes it `not_checked`, which counts as not passed.
 - **`NoPlaceholder` also fails a markdown link `[text](url)` in a message body.** Accepted: messages are plain text.
 
+## Review fixes after M1 to M4 (2026-12-20)
+
+Each of M1 to M4 was reviewed by an independent reviewer against its acceptance criteria. M1 and M2 were approved, M3 and M4 were rejected and fixed.
+
+- **The line after the profile fence holds no owner text** (M3, commit 456ce7e). It names a language only from the module's own table; a variant or an unknown language is pointed at on the Language line inside the fence. The owner's language answer could otherwise place text after the closing tag.
+- **Lead key, one rule per platform** (M4, commit 749fc39). Two businesses on one platform could share a key (`facebook.com/p/...`, Maps short links, `sites.google.com/view/...`). The key now keeps the identifying part of the URL for each platform; the full table is in the docstrings of `marketing/goals/channels.py`.
+  - A URL that names no single business (a post, a search, directions, a group, a bare platform host) is not a key: the rule falls back to name plus region, and with no name it raises an error. There is no shared fallback key.
+  - A short link's id is the key, case kept. It can split one business into two keys but can never merge two.
+  - A Maps place URL with only a name uses the name; a place id or cid overrides it. Two branches with the same name and no id in the URL share a key.
+  - User names are compared lower-cased with punctuation kept, so `acme.cafe` and `acme_cafe` are two accounts.
+- **A person's page is refused for every contact type**, as the contact value and as the page it was listed on (LinkedIn `/in/` and `/pub/`, Facebook `profile.php` and `/people/`). Facebook also uses `profile.php?id=` for some newer business pages, so a few genuine business pages are refused as contacts; that is the safe side of "public business data only".
+- **Mobile hosts fold into the domain** (`m.acme.com` is `acme.com`) only when a registrable domain remains.
+- **A similarity check with nothing to compare against is `not_checked`**, so a follow-up whose first message is missing cannot pass.
+- **The registry refuses a goal that lists `ask_human`**: an in-graph question cannot be resumed after a restart; a goal asks through an approval point.
+- **Deleted records are never selected**: a `Select` that includes `deleted` is refused, and `deleted` is always in the exclusion list.
+- **The spec hash includes each function's source text**, so a changed key rule or predicate marks an unfinished run stale. It does not include the functions or tables a function reads (for example the channel limits).
+- **Unknown provider cost is never zero** (M2, commit 23e132b). An error raised after a request left carries the reported cost, or `None` with `request_sent=True`; the caller settles the reservation with the estimate. A treg answer without a cost header is counted at the endpoint's estimate with `cost_reported=False`; a replayed call stays free, as treg documents. A redirect or an empty body on a video poll or download is an error.
+
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
 ### treg.to
