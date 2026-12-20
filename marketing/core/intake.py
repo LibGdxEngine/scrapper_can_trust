@@ -55,6 +55,11 @@ class Question:
 
 QUESTIONS: tuple[Question, ...] = (
     # --- the business -------------------------------------------------------
+    # Optional here so a saved intake never fails on it; the business profile
+    # (core/profile.py) lists it as missing, and a goal run refuses without it.
+    Question("business_name", "Business and offer", "Business name",
+             "What is the name of your business, as customers see it?",
+             "Bayt Al Lugha / بيت اللغة"),
     Question("offer", "Business and offer", "What we sell",
              "What do you sell? Product or service, physical or digital.",
              "online Arabic tutoring for kids, 1:1 video lessons", required=True),
@@ -80,6 +85,9 @@ QUESTIONS: tuple[Question, ...] = (
     Question("languages", "Market", "Languages customers use",
              "Which languages or dialects do your customers use when they search and buy?",
              "Egyptian Arabic, often mixed with English", required=True),
+    Question("output_language", "Market", "Language to write in",
+             "Which language should your marketing be written in (and the dialect, if it matters)?",
+             "Egyptian Arabic"),
     Question("regulated", "Market", "Regulated field",
              "Is your field regulated (health, finance, food, legal, children, alcohol...)? "
              "Say which, or 'no'.", "children's education"),
@@ -127,6 +135,9 @@ QUESTIONS: tuple[Question, ...] = (
     Question("voice", "Voice and tone", "Voice",
              "How should you sound? Three or four adjectives, and an example sentence if you "
              "have one.", "warm, simple, encouraging"),
+    Question("visual", "Visual style", "Colours and visual style",
+             "Your brand colours (names or hex codes) and the look you want for images, in a few "
+             "words.", "navy, gold, #F5F0E6, warm photos of real families"),
     Question("use", "Words to use", "Words to use",
              "Words, phrases and spellings you want to see.", "'lesson', not 'class'"),
     Question("avoid", "Words to avoid", "Words to avoid",

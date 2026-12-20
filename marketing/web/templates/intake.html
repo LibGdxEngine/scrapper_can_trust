@@ -4,6 +4,9 @@
 <h1>Your business profile</h1>
 <p class="hint">Answer what you can; only the questions marked * are required. Some questions
 appear only when they apply (for example, B2B or a local business). You can edit this any time.</p>
+{% if missing %}
+<p class="hint">Goal runs also need: {{ missing|join(', ') }}.</p>
+{% endif %}
 <form method="post" action="/intake" id="intake">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {% for section in sections %}

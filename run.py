@@ -12,23 +12,47 @@ import argparse
 import asyncio
 import sys
 
-from marketing.core import intake, registry
+from marketing.core import intake, profile, registry
 from marketing.core.runner import run
+from marketing.core.store import Store
 from marketing.core.workspace import RunLocked, Workspace
 
 
-def run_intake(workspace: Workspace) -> None:
-    """Ask the intake questions in the terminal and save the answers as brand.md."""
+def run_intake(workspace: Workspace, store: Store | None = None) -> None:
+    """Ask the intake questions in the terminal; save the answers and the business
+    profile in the store and regenerate brand.md from them.
+
+    main() always passes the project's store. Without one only brand.md is
+    written: the store's default is the real database file, which a caller
+    that did not ask for it (an offline test) must not touch.
+    """
     path = workspace.root / "brand.md"
     if path.exists() and input(f"{path} exists. Replace it? (y/N): ").strip().lower() != "y":
         print("Kept the existing brand.md.")
         return
+    stored = profile.stored_answers(store, workspace.client) if store else {}
     print(f"Client intake for {workspace.client!r}. Required questions must be answered; "
-          "press Enter to skip the others.")
-    answers = intake.ask_all(intake.ask_in_terminal)
-    workspace.root.mkdir(parents=True, exist_ok=True)
-    path.write_text(intake.brand_markdown(answers, workspace.client), encoding="utf-8")
-    print(f"\nSaved {path}. Edit it any time; the agents read it on every run.")
+          "press Enter to skip the others"
+          + (", or to keep the answer you saved last time." if stored else "."))
+
+    def ask(q: intake.Question) -> str:
+        answer = intake.ask_in_terminal(q)
+        if not answer.strip() and stored.get(q.key):
+            print(f"  kept: {stored[q.key]}")
+            return str(stored[q.key])
+        return answer
+
+    answers = intake.ask_all(ask)
+    if store is None:
+        workspace.root.mkdir(parents=True, exist_ok=True)
+        path.write_text(intake.brand_markdown(answers, workspace.client), encoding="utf-8")
+        print(f"\nSaved {path}. Edit it any time; the agents read it on every run.")
+        return
+    saved = profile.save_profile(store, workspace, answers)
+    print(f"\nSaved the business profile and {path}. The agents read brand.md on every run; "
+          "run the intake again to change the profile (edits to brand.md are overwritten then).")
+    if missing := profile.missing_fields(saved):
+        print("Goal runs need these answers too: " + ", ".join(missing) + ".")
 
 
 def main():
@@ -52,7 +76,7 @@ def main():
         if not args.client:
             parser.error("--intake needs --client")
         try:
-            run_intake(Workspace(args.client))
+            run_intake(Workspace(args.client), Store())
         except ValueError as exc:
             sys.exit(f"Error: {exc.args[0]}")
         return

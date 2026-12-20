@@ -6,14 +6,15 @@ fill it in by hand. Leave a section empty if you do not know it yet; the agents
 will mark what is missing.
 
 ## Business and offer
-What you sell, to whom, at what price, and what makes it different.
+Your business name, what you sell, to whom, at what price, and what makes it different.
 
 ## Audience
 Who buys, what they need, and what holds them back.
 
 ## Market
-Country or region, city if you are local, the languages customers use, and
-whether your field is regulated (and the rules on claims if it is).
+Country or region, city if you are local, the languages customers use, the
+language your marketing should be written in, and whether your field is
+regulated (and the rules on claims if it is).
 
 ## Competitors
 Three to five competitors you know, with links, and who you lose customers to.
@@ -24,6 +25,9 @@ from the agents (research, content, or both; which channels).
 
 ## Voice and tone
 How you sound, in three or four adjectives, with a short example sentence if you have one.
+
+## Visual style
+Your brand colours (names or hex codes) and the look you want for images.
 
 ## Words to use
 Terms, phrases and spellings you want to see in your content.

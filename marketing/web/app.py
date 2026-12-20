@@ -22,8 +22,9 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from marketing.core import intake, registry
+from marketing.core import intake, profile, registry
 from marketing.core.limits import MAX_USD_PER_REQUEST
+from marketing.core.store import Store
 from marketing.core.workspace import read_brand
 from marketing.web import auth
 from marketing.web.db import DB_PATH, Database
@@ -49,6 +50,9 @@ AGENT_LABELS = {"research": "Market research", "content": "Content"}
 def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
                manager_options: dict | None = None) -> FastAPI:
     db = Database(db_path)
+    # The goal store lives in the same file (core/store.py), so a test's temp
+    # database holds both and the terminal sees the web accounts' profiles.
+    store = Store(db_path)
     email_failures = auth.Limiter(FAILURES_PER_EMAIL, WINDOW_S)
     ip_failures = auth.Limiter(FAILURES_PER_IP, WINDOW_S)
     ip_logins = auth.Limiter(LOGINS_PER_IP, WINDOW_S)
@@ -187,8 +191,14 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
     @app.get("/intake", response_class=HTMLResponse)
     def intake_form(request: Request):
         session = require_user(request)
+        ws = request.app.state.jobs.workspace(session["user_id"])
+        # Pre-filled from this account's own stored answers (its workspace name is the key).
+        stored = store.get_profile(ws.client)
+        missing = (profile.missing_fields(profile.BusinessProfile.model_validate(stored.profile))
+                   if stored else [])
         return page(request, "intake.html", session, questions=intake.QUESTIONS,
-                    sections=intake.SECTIONS)
+                    sections=intake.SECTIONS, given=stored.answers if stored else None,
+                    missing=missing)
 
     @app.post("/intake")
     async def intake_save(request: Request):
@@ -205,9 +215,8 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
                         sections=intake.SECTIONS, given=given, status_code=400,
                         error="Please answer the required questions: " + " / ".join(missing))
         ws = request.app.state.jobs.workspace(session["user_id"])
-        ws.root.mkdir(parents=True, exist_ok=True)
-        (ws.root / "brand.md").write_text(
-            intake.brand_markdown(answers, session["email"]), encoding="utf-8")
+        # Answers and profile into the store, brand.md regenerated from the same answers.
+        profile.save_profile(store, ws, answers, title=session["email"])
         return RedirectResponse("/app", status_code=303)
 
     # ---- runs ----------------------------------------------------------------
