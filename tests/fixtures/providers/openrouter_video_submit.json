@@ -1,0 +1,6 @@
+{
+  "_note": "Built from the response shape in OpenRouter's API reference (DECISIONS.md, 'OpenRouter'), not recorded from a live call: no OPENROUTER_API_KEY was available (BLOCKERS.md B2).",
+  "id": "vid_123",
+  "polling_url": "https://openrouter.ai/api/v1/videos/vid_123",
+  "status": "pending"
+}

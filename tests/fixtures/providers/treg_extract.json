@@ -1,0 +1,18 @@
+{
+  "_unverified": true,
+  "_note": "Constructed from treg's catalog schema and envelope (DECISIONS.md, 'treg.to'), not recorded: treg publishes no example response (BLOCKERS.md B1). Item field names are guesses that the adapter's candidate lists must cover; replace with a recorded response once TREG_TOKEN exists.",
+  "output": {
+    "count": 1,
+    "pages": [
+      {
+        "url": "https://cafenil.example/contact",
+        "title": "Contact us",
+        "markdown": "Email info@cafenil.example. Call +20 2 1234 5678."
+      }
+    ]
+  },
+  "raw": null,
+  "_treg": {
+    "call_id": "call_extract_1"
+  }
+}

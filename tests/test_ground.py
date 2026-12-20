@@ -55,7 +55,8 @@ def test_dynamic_prefixes_are_documented():
 def test_env_example_holds_no_secret_values():
     for line in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines():
         match = re.match(r"^#?\s*([A-Z][A-Z0-9_]*)=(.*)$", line)
-        if match and re.search(r"KEY|TOKEN|SECRET|PASSWORD", match.group(1)):
+        # TOKEN but not TOKENS: GOAL_MAX_TOKENS is a number of tokens, not a secret.
+        if match and re.search(r"KEY|TOKEN(?!S)|SECRET|PASSWORD", match.group(1)):
             assert match.group(2).strip() == "", f"{match.group(1)} must be empty in .env.example"
 
 

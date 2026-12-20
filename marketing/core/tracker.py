@@ -9,6 +9,7 @@ import os
 import threading
 import time
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -67,6 +68,79 @@ def _price_for(model: str):
     return None
 
 
+def _requested_spec(metadata: dict | None) -> str | None:
+    """The model spec a call asked for, from its callback metadata, or None.
+
+    What this relies on (langchain-core 1.8.5, BaseChatModel): before each call
+    it merges the model's `_get_ls_params()` into the metadata handed to
+    `on_chat_model_start`. ChatAnthropic sets ls_provider "anthropic" and
+    ChatOpenRouter "openrouter", each with ls_model_name = the model it was
+    built with (or a per-call override). That is the model that was asked for,
+    which can differ from the name in the response (OpenRouter may answer with
+    a routed or dated id).
+    """
+    metadata = metadata or {}
+    provider = metadata.get("ls_provider")
+    name = metadata.get("ls_model_name")
+    if provider in ("anthropic", "openrouter") and isinstance(name, str) and name:
+        return f"{provider}:{name}"
+    return None
+
+
+def _reported_cost(response_metadata: dict) -> float | None:
+    """The cost the provider reported for a call (OpenRouter: response_metadata["cost"], USD)."""
+    value = response_metadata.get("cost")
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        cost = float(value)
+    except (TypeError, ValueError):
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
+@dataclass(frozen=True)
+class CallCost:
+    """One model call as priced. `priced` False means no price at all, not $0.
+
+    source: "reported" (the provider's own figure), "requested" (the price of
+    the spec the call asked for), "response" (the price of the name in the
+    response, the older agents' rule) or "none".
+    """
+
+    agent: str
+    model: str
+    requested: str | None
+    cost_usd: float
+    priced: bool
+    source: str
+
+
+class Reservation:
+    """Money set aside for a call that has not returned yet. See RunTracker.reserve."""
+
+    def __init__(self, tracker: RunTracker, usd: float, kind: str, name: str) -> None:
+        self._tracker = tracker
+        self.usd = usd
+        self.kind = kind
+        self.name = name
+        self.open = True
+
+    def settle(self, actual_usd: float) -> bool:
+        """Replace the reservation by the real cost, which is added to the total.
+
+        For costs the tracker does not see by itself (a paid tool call, an
+        image). A model call's cost is recorded by the callback; end its
+        reservation with release(), or it is counted twice. Idempotent:
+        returns False if the reservation was already settled or released.
+        """
+        return self._tracker._close_reservation(self, actual_usd)
+
+    def release(self) -> bool:
+        """Give the reserved money back without adding a cost. Idempotent."""
+        return self._tracker._close_reservation(self, None)
+
+
 class RunTracker(BaseCallbackHandler):
     """Prints each step as it happens and totals tokens and cost per model."""
 
@@ -93,6 +167,11 @@ class RunTracker(BaseCallbackHandler):
                      "cache_write_5m": 0, "cache_write_1h": 0, "cost": 0.0}
         )
         self.unpriced: set[str] = set()
+        self._requested_by_run: dict[Any, str | None] = {}
+        self.calls: list[CallCost] = []  # every priced (or unpriced) model call, in order
+        self.unpriced_calls = 0  # calls with no price from any source (a goal run stops on these)
+        self.other_costs: dict[tuple[str, str], float] = defaultdict(float)  # (kind, name) -> USD
+        self._reserved = 0.0
 
     # ---- helpers ---------------------------------------------------------
 
@@ -116,27 +195,35 @@ class RunTracker(BaseCallbackHandler):
     def on_chat_model_start(self, serialized, messages, *, run_id, metadata=None, **kwargs):
         agent = self._agent(metadata)
         self._agent_by_run[run_id] = agent
+        self._requested_by_run[run_id] = _requested_spec(metadata)
         self._log(agent, "thinking...")
 
     def on_llm_end(self, response: LLMResult, *, run_id, **kwargs):
         agent = self._agent_by_run.pop(run_id, "?")
+        requested = self._requested_by_run.pop(run_id, None)
+        # ChatOpenRouter's non-streaming path puts the model name here, not on the message.
+        output_model = (response.llm_output or {}).get("model_name")
         for gens in response.generations:
             for gen in gens:
                 msg = getattr(gen, "message", None)
                 if msg is None:
                     continue
-                self._record_usage(agent, msg)
+                self._record_usage(agent, msg, requested=requested, output_model=output_model)
                 text = msg.text if isinstance(msg.text, str) else ""
                 if text.strip():
                     self._log(agent, f"says: {_short(text)}")
                 for call in getattr(msg, "tool_calls", None) or []:
                     self._log(agent, f"wants tool {call['name']}({_short(call['args'], 120)})")
 
-    def _record_usage(self, agent: str, msg) -> None:
+    def _record_usage(self, agent: str, msg, *, requested: str | None = None,
+                      output_model: str | None = None) -> None:
         usage = getattr(msg, "usage_metadata", None)
-        if not usage:
+        reported = _reported_cost(msg.response_metadata or {})
+        if not usage and reported is None:
             return
-        model = (msg.response_metadata or {}).get("model_name") or "unknown"
+        usage = usage or {}
+        model = ((msg.response_metadata or {}).get("model_name") or output_model
+                 or (requested.split(":", 1)[1] if requested else None) or "unknown")
         details = usage.get("input_token_details") or {}
         cache_read = details.get("cache_read") or 0
         write_1h = details.get("ephemeral_1h_input_tokens") or 0
@@ -147,14 +234,25 @@ class RunTracker(BaseCallbackHandler):
         uncached = max(usage.get("input_tokens", 0) - cache_read - write_5m - write_1h, 0)
         output = usage.get("output_tokens", 0)
 
-        price = _price_for(model)
-        cost = 0.0
+        # Order: the provider's reported cost, else the price of the spec the
+        # call asked for, else the price of the name in the response (the
+        # only rule the older agents had; kept so their totals do not change).
+        price = None
+        source = "none"
+        requested_price = self._requested_price(requested)
+        if reported is not None:
+            source = "reported"
+        elif requested_price is not None:
+            price, source = requested_price, "requested"
+        elif (found := _price_for(model)) is not None:
+            price, source = found, "response"
+        cost = reported if reported is not None else 0.0
         if price:
             p_in, p_out, p_read = price
             cost = (uncached * p_in + output * p_out + cache_read * p_read
                     + write_5m * p_in * 1.25 + write_1h * p_in * 2.0) / 1_000_000
-        else:
-            self.unpriced.add(model)
+        if source == "none":
+            self.unpriced.add(requested or model)
 
         with self._lock:
             u = self.usage[model]
@@ -165,12 +263,34 @@ class RunTracker(BaseCallbackHandler):
             u["cache_write_5m"] += write_5m
             u["cache_write_1h"] += write_1h
             u["cost"] += cost
+            self.calls.append(CallCost(agent=agent, model=model, requested=requested, cost_usd=cost,
+                                       priced=source != "none", source=source))
+            if source == "none":
+                self.unpriced_calls += 1
 
         self._log(agent, f"{model}: in={uncached} cache_read={cache_read} "
                          f"cache_write={write_5m + write_1h} out={output} -> ${cost:.4f}")
 
+    @staticmethod
+    def _requested_price(requested: str | None) -> tuple[float, float, float] | None:
+        """(input, output, cache_read) USD per 1M tokens of the requested spec, or None."""
+        if not requested:
+            return None
+        # Imported here: providers.prices imports this module for PRICES.
+        from marketing.providers.prices import price_for
+
+        try:
+            price = price_for(requested)
+        except ValueError:  # a spec this project would not build, e.g. openrouter:anthropic/...
+            return None
+        if price is None:
+            return None
+        cache_read = price.input if price.cache_read is None else price.cache_read
+        return (price.input, price.output, cache_read)
+
     def on_llm_error(self, error, *, run_id, **kwargs):
         agent = self._agent_by_run.pop(run_id, "?")
+        self._requested_by_run.pop(run_id, None)
         self._log(agent, f"MODEL ERROR: {_short(error)}")
 
     # ---- tool calls ------------------------------------------------------
@@ -234,9 +354,66 @@ class RunTracker(BaseCallbackHandler):
     def tavily_cost(self) -> float:
         return self.tavily_credits * self.tavily_usd_per_credit
 
+    def other_cost(self) -> float:
+        """Costs added with add_cost (treg calls, images), in USD."""
+        with self._lock:
+            return sum(self.other_costs.values())
+
     def total_cost(self) -> float:
-        """Estimated spend so far, models plus Tavily, in USD (the budget checks this)."""
-        return self.model_cost() + self.tavily_cost()
+        """Estimated spend so far, models plus Tavily plus add_cost, in USD (the budget checks this)."""
+        return self.model_cost() + self.tavily_cost() + self.other_cost()
+
+    # ---- costs outside model calls, and reservations -----------------------
+
+    def add_cost(self, usd: float, *, kind: str, name: str) -> None:
+        """Add a cost that is not a model call (a treg call, an image) to the total. Thread-safe."""
+        usd = float(usd)
+        if not math.isfinite(usd) or usd < 0:
+            raise ValueError(f"a cost must be a finite number >= 0, not {usd!r}")
+        with self._lock:
+            self.other_costs[(kind, name)] += usd
+
+    def reserve(self, usd: float, *, kind: str = "model", name: str = "") -> Reservation:
+        """Set `usd` aside for a call about to be made. It does not change total_cost().
+
+        A budget rule compares committed_usd() (spent plus reserved) with the
+        budget before a call, so two calls in flight at once cannot both pass
+        on the same remaining money. The caller ends every reservation with
+        settle() or release().
+        """
+        usd = float(usd)
+        if not math.isfinite(usd) or usd < 0:
+            raise ValueError(f"a reservation must be a finite number >= 0, not {usd!r}")
+        with self._lock:
+            self._reserved += usd
+        return Reservation(self, usd, kind, name)
+
+    def _close_reservation(self, reservation: Reservation, actual_usd: float | None) -> bool:
+        if actual_usd is not None:
+            actual_usd = float(actual_usd)
+            if not math.isfinite(actual_usd) or actual_usd < 0:
+                raise ValueError(f"a cost must be a finite number >= 0, not {actual_usd!r}")
+        with self._lock:
+            if not reservation.open:
+                return False
+            reservation.open = False
+            self._reserved = max(self._reserved - reservation.usd, 0.0)
+            if actual_usd is not None:
+                self.other_costs[(reservation.kind, reservation.name)] += actual_usd
+        return True
+
+    def reserved_usd(self) -> float:
+        """Money set aside by open reservations."""
+        with self._lock:
+            return self._reserved
+
+    def spent_usd(self) -> float:
+        """Same as total_cost()."""
+        return self.total_cost()
+
+    def committed_usd(self) -> float:
+        """Spent plus reserved: what a budget rule compares with the budget."""
+        return self.total_cost() + self.reserved_usd()
 
     def failure_lines(self) -> list[str]:
         """One line per tool that failed during the request, e.g. for the summary."""
@@ -256,8 +433,11 @@ class RunTracker(BaseCallbackHandler):
             )
         tavily = self.tavily_cost()
         lines.append(f"{'tavily (' + str(self.tavily_credits) + ' credits)':<68}{tavily:>10.4f}")
+        other = self.other_cost()
+        if other:
+            lines.append(f"{'other (treg, images)':<68}{other:>10.4f}")
         lines.append("-" * 78)
-        lines.append(f"{'TOTAL':<68}{total + tavily:>10.4f}")
+        lines.append(f"{'TOTAL':<68}{total + tavily + other:>10.4f}")
         if self.unpriced:
             lines.append(f"No price for: {', '.join(sorted(self.unpriced))} (counted as $0; add to PRICES)")
         lines.append("Estimates: models from token counts at list prices, Tavily from credits "
