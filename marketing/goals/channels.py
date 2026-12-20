@@ -216,17 +216,35 @@ def _whatsapp_number(value: str) -> str:
     return value
 
 
-def _person_page(url: str) -> str:
+# Leading LinkedIn path segments that come before the real path: the mobile-lite
+# site (/mwlite/in/<x>) and a language code (/ar/in/<x>, /pt-br/in/<x>).
+_LINKEDIN_PREFIX = re.compile(r"mwlite|[a-z]{2}(?:-[a-z]{2})?")
+
+
+def _linkedin_segments(segments: list[str]) -> list[str]:
+    """LinkedIn path segments with the mwlite / language prefixes dropped.
+    "in" is never dropped although it looks like a language code: it is the
+    profile section itself. Only leading segments go, so company/in-x and
+    company/acme/in/x keep their first segment and stay company pages."""
+    i = 0
+    while i < len(segments) and segments[i] not in ("in", "pub") and _LINKEDIN_PREFIX.fullmatch(segments[i]):
+        i += 1
+    return segments[i:]
+
+
+def person_page(url: str) -> str:
     """Why `url` is a person's page ("" when it is not).
 
     The plan allows public business data only, so a page that belongs to a
     person is refused for every contact type, as the contact itself and as the
-    page it was listed on. These are the platform URL shapes that name a person
-    and never a business: LinkedIn /in/, /pub/ and the old /profile/view;
-    Facebook /people/ and profile.php. On Instagram, X, TikTok and the others a
-    person and a business use the same URL shape, so the URL cannot tell.
-    Facebook also serves some newer business pages at profile.php?id=...; such
-    a page is refused too, and the lead keeps its other contacts.
+    page it was listed on, and a goal's Lead model refuses it as the lead's
+    website or source with this helper. These are the platform URL shapes that
+    name a person and never a business: LinkedIn /in/<x> and /pub/<x> (also
+    behind /mwlite/ or a language code) and the old /profile/view; Facebook
+    /people/ and profile.php. On Instagram, X, TikTok and the others a person
+    and a business use the same URL shape, so the URL cannot tell. Facebook
+    also serves some newer business pages at profile.php?id=...; such a page
+    is refused too, and the lead keeps its other contacts.
     """
     text = (url or "").strip()
     if not text:
@@ -238,7 +256,8 @@ def _person_page(url: str) -> str:
     host = _platform_host(normalise_domain(text))
     segments = [s.lower() for s in parts.path.split("/") if s]
     if host == "linkedin.com":
-        if segments[:1] in (["in"], ["pub"]):
+        segments = _linkedin_segments(segments)
+        if segments[:1] in (["in"], ["pub"]) and len(segments) > 1:
             return f"a person's LinkedIn profile (linkedin.com/{segments[0]}/)"
         if segments[:2] == ["profile", "view"]:
             return "a person's LinkedIn profile (linkedin.com/profile/view)"
@@ -248,6 +267,9 @@ def _person_page(url: str) -> str:
         if segments[:1] == ["people"]:
             return "a Facebook personal profile (facebook.com/people/)"
     return ""
+
+
+_person_page = person_page  # the name the contact checks have used since the first review
 
 
 def _check_company_page(value: str) -> ContactVerdict:
@@ -345,12 +367,25 @@ def fitting_channel(message_channel: str, lead_data: Mapping[str, Any]) -> Mappi
 
 # --- lead keys ----------------------------------------------------------------------------
 
+# Store and site builders that serve many businesses under one host by PATH:
+# salla.sa/<store> (Saudi shops) and taplink.cc/<name> (link-in-bio pages). The
+# key is the host plus the first segment. Only builders known to be path-based
+# are listed: a builder that gives each shop its own sub-domain (Shopify's
+# <shop>.myshopify.com, Wix's own <user>.wixsite.com host, Blogger, WordPress.com,
+# business.site, Squarespace, Weebly) needs no rule, because its host already
+# differs per shop and the normalised host is the key.
+PATH_SITE_BUILDERS: frozenset[str] = frozenset({"salla.sa", "taplink.cc"})
+# Builders with a sub-domain per USER and a path per SITE: one user may run
+# several businesses' sites, so the key is the user's sub-host plus the site
+# segment (<user>.wixsite.com/<site>), never the sub-host alone.
+USER_HOST_SITE_BUILDERS: frozenset[str] = frozenset({"wixsite.com"})
 # Hosts where many businesses share one domain, so the page path tells them apart.
 PLATFORM_HOSTS: frozenset[str] = frozenset({
     "facebook.com", "instagram.com", "linkedin.com", "wa.me", "linktr.ee", "google.com",
     "x.com", "tiktok.com", "youtube.com", "t.me", "snapchat.com", "pinterest.com",
     "threads.net", "yelp.com", "tripadvisor.com", "booking.com", "talabat.com", "elmenus.com",
     "foursquare.com", "beacons.ai", "bio.link", "sites.google.com", "youtu.be",
+    *PATH_SITE_BUILDERS,
 })
 # Other spellings of the same platforms. A sub-host of any of these (m., web.,
 # ar-ar., business., chat., docs., ...) belongs to the same platform: see _platform_host.
@@ -370,6 +405,7 @@ _COUNTRY_DOMAIN = re.compile(r"(google|tripadvisor|yelp|pinterest)\.(?:com?\.)?[
 SHORT_LINK_HOSTS: frozenset[str] = frozenset({
     "maps.app.goo.gl", "goo.gl", "g.page", "g.co", "forms.gle", "lnkd.in", "pin.it",
     "bit.ly", "t.co", "tinyurl.com", "ow.ly", "buff.ly", "rebrand.ly", "cutt.ly", "is.gd",
+    "wa.link",  # WhatsApp chat links made by a third-party generator
 })
 # Short-link path words that are a section, not an id (goo.gl/maps/<id>, g.page/r/<id>).
 _SHORT_SECTIONS = frozenset({"maps", "r", "kgs"})
@@ -457,7 +493,7 @@ def _facebook(raw: list[str], query: str) -> str:
     if low[0] == "p":  # facebook.com/p/<Name-123>/: the newer page address
         return f"p/{_handle(raw[1])}" if len(raw) > 1 else ""
     if low[0] == "pg":  # facebook.com/pg/<name>/about: the same page as facebook.com/<name>
-        return _first_handle(raw[1:], _FACEBOOK_NO_BUSINESS)
+        return _facebook_user(raw[1:])
     if low[0] == "pages":
         rest = raw[1:]
         if rest[:1] and rest[0].lower() == "category":
@@ -470,7 +506,16 @@ def _facebook(raw: list[str], query: str) -> str:
     if low[0] == "people":
         rest = raw[1:3] if len(raw) > 2 and raw[2].isdigit() else raw[1:2]
         return "people/" + "/".join(_handle(s) for s in rest) if rest else ""
-    return _first_handle(raw, _FACEBOOK_NO_BUSINESS)
+    return _facebook_user(raw)
+
+
+def _facebook_user(raw: list[str]) -> str:
+    """A Facebook user name with its dots dropped. Facebook ignores dots in a
+    user name (facebook.com/Acme.Cafe is facebook.com/acmecafe), so keeping
+    them would give one page two keys. Only here: a /p/<Name-id> or pages/...
+    segment is a title, not a user name, and on Instagram and the others a dot
+    is part of the name (acme.cafe and acmecafe are two accounts)."""
+    return _first_handle(raw, _FACEBOOK_NO_BUSINESS).replace(".", "")
 
 
 _INSTAGRAM_NO_BUSINESS = frozenset({
@@ -489,6 +534,7 @@ def _instagram(raw: list[str], query: str) -> str:
 
 
 def _linkedin(raw: list[str], query: str) -> str:
+    raw = raw[len(raw) - len(_linkedin_segments([s.lower() for s in raw])):]  # /mwlite/, /ar/ prefixes
     low = [s.lower() for s in raw]
     if low[:1] in (["company"], ["showcase"], ["school"], ["in"]) and len(raw) > 1:
         return f"{low[0]}/{_handle(raw[1])}"
@@ -691,6 +737,7 @@ _PATH_RULES: dict[str, Callable[[list[str], str], str]] = {
     "booking.com": _booking, "talabat.com": _talabat, "elmenus.com": _elmenus,
     "foursquare.com": _foursquare, "linktr.ee": _link_in_bio, "beacons.ai": _link_in_bio,
     "bio.link": _link_in_bio,
+    **{host: _default_path for host in PATH_SITE_BUILDERS},
 }
 
 
@@ -723,13 +770,21 @@ def lead_key(website: str | None, name: str | None, region: str | None) -> str:
       by the platform's rule in _PATH_RULES ("facebook.com/acmecafe",
       "facebook.com/p/acme-123", "linkedin.com/company/acme",
       "google.com/maps?cid=123", "sites.google.com/view/acme");
+    - a path-based store or site builder (PATH_SITE_BUILDERS): host plus the
+      first segment ("salla.sa/acme-store"); a per-user sub-host builder
+      (USER_HOST_SITE_BUILDERS): sub-host plus site ("acme.wixsite.com/cafe");
     - a short link (SHORT_LINK_HOSTS): the host plus the short id, case kept
       ("maps.app.goo.gl/AbC123");
     - otherwise "name:" plus the normalised name and region. That includes a
       platform URL that names no single business (an Instagram post, a Maps
-      search, a bare platform host, a platform section such as linkedin.com/feed):
-      such a URL never becomes a key, because every lead found through one
-      would then be the same lead.
+      search, a bare platform host, a platform section such as linkedin.com/feed)
+      and a person's page (person_page(), e.g. linkedin.com/in/<x>; Facebook
+      profile.php?id= is kept, as business pages use it too): such a URL never
+      becomes a key, because every lead found through one would then be the
+      same lead, or a person.
+    The key rule only declines to key a lead by a person's page. Refusing a
+    person's page as a lead's website or source is the job of the goal's Lead
+    model, with person_page(url) (non-empty: refuse, with that reason).
     A key is therefore never a bare platform host, nor a platform host followed
     only by section words. "www.", upper case, a trailing slash, a tracking
     query and a mobile host do not change it.
@@ -744,11 +799,18 @@ def lead_key(website: str | None, name: str | None, region: str | None) -> str:
         platform: str | None
         if host in SHORT_LINK_HOSTS:
             platform, path = host, _short_link_path(url)
+        elif any(host.endswith("." + builder) for builder in USER_HOST_SITE_BUILDERS):
+            platform, path = host, _default_path(*_split(url))  # <user>.wixsite.com/<site>
         else:
             platform = _platform_host(host)
             if platform is None:
                 return host
             path = _platform_path(platform, url)
+            if path and person_page(url) and not path.startswith("profile.php?"):
+                # A person's profile never keys a lead (public business data only).
+                # profile.php?id= is the exception: Facebook also serves business
+                # pages there, and its numeric id names exactly one page.
+                path = ""
         if path:
             return f"{platform}/{path}"
     norm_name = normalise_name(name or "")

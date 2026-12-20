@@ -405,3 +405,70 @@ def test_host_comparisons_are_exact_or_dot_suffix():
     lookalike_wa = "https://notwhatsapp.com/send?phone=201001234567"
     assert not validate_contact("whatsapp_business", lookalike_wa, LISTED)
     assert validate_contact("whatsapp_business", "https://api.whatsapp.com/send?phone=201001234567", LISTED)
+
+
+# --- review follow-up: path-based site builders, person pages, LinkedIn prefixes, Facebook dots ---
+
+
+@pytest.mark.parametrize(("a", "b"), [
+    ("https://salla.sa/acme-store", "https://salla.sa/nile-store"),
+    ("https://acme.wixsite.com/cafe", "https://nile.wixsite.com/cafe"),
+    ("https://acme.wixsite.com/cafe", "https://acme.wixsite.com/bakery"),
+    ("https://taplink.cc/acmecafe", "https://taplink.cc/nilecafe"),
+    ("https://wa.link/abc123", "https://wa.link/xyz789"),
+])
+def test_path_based_site_builders_keep_two_businesses_apart(a, b):
+    assert lead_key(a, None, None) != lead_key(b, None, None)
+
+
+def test_path_based_site_builder_keys():
+    assert lead_key("https://salla.sa/acme-store/products?utm=x", None, None) == "salla.sa/acme-store"
+    assert lead_key("https://www.salla.sa/Acme-Store/", None, None) == "salla.sa/acme-store"
+    assert lead_key("https://acme.wixsite.com/cafe/menu", None, None) == "acme.wixsite.com/cafe"
+    assert lead_key("https://wa.link/AbC123", None, None) == "wa.link/AbC123"
+    for bare in ("https://salla.sa/", "https://acme.wixsite.com/", "https://taplink.cc", "https://wa.link/"):
+        assert lead_key(bare, "Acme", "Riyadh") == "name:acme|riyadh", bare
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.linkedin.com/in/john-doe", "https://linkedin.com/pub/john-doe/1/2/3",
+    "https://www.linkedin.com/mwlite/in/john-doe", "https://www.facebook.com/people/John-Doe/1000123/",
+])
+def test_a_person_page_never_becomes_a_lead_key(url):
+    from marketing.goals.channels import person_page
+
+    assert person_page(url)
+    assert lead_key(url, "Acme", "Cairo") == "name:acme|cairo"
+    with pytest.raises(ValueError):
+        lead_key(url, None, None)
+
+
+@pytest.mark.parametrize(("url", "is_person"), [
+    ("https://www.linkedin.com/mwlite/in/john-doe", True),
+    ("https://www.linkedin.com/mwlite/pub/john-doe/1/2/3", True),
+    ("https://www.linkedin.com/ar/in/john-doe/", True),
+    ("https://www.linkedin.com/pt-br/in/john-doe", True),
+    ("https://www.linkedin.com/company/in-something", False),
+    ("https://www.linkedin.com/company/acme/in/x", False),
+    ("https://www.linkedin.com/showcase/pub-crawl", False),
+    ("https://www.linkedin.com/in/", False),
+])
+def test_person_page_covers_prefixed_linkedin_paths(url, is_person):
+    from marketing.goals.channels import person_page
+
+    assert bool(person_page(url)) is is_person
+    company = "https://www.linkedin.com/company/acme/"
+    assert bool(validate_contact("company_page", company, url)) is not is_person
+
+
+def test_facebook_user_names_ignore_dots_but_other_platforms_do_not():
+    assert lead_key("https://facebook.com/Acme.Cafe", None, None) == lead_key("https://facebook.com/acmecafe",
+                                                                                None, None)
+    assert lead_key("https://m.me/acme.cafe", None, None) == "facebook.com/acmecafe"
+    assert lead_key("https://facebook.com/pg/Acme.Cafe/about", None, None) == "facebook.com/acmecafe"
+    assert (lead_key("https://facebook.com/p/Acme.Cafe-100083/", None, None)
+            == "facebook.com/p/acme.cafe-100083")
+    assert (lead_key("https://facebook.com/pages/Acme.Diner/111", None, None)
+            == "facebook.com/pages/acme.diner/111")
+    assert lead_key("https://instagram.com/acme.cafe", None, None) != lead_key("https://instagram.com/acmecafe",
+                                                                                None, None)
