@@ -137,6 +137,30 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _set_wal(conn: sqlite3.Connection) -> None:
+    """Switch the database to WAL, waiting while another connection holds it.
+
+    Changing the journal mode needs the file to itself, and SQLite does not
+    always call the busy handler for this statement: when a second process is
+    inside its migration transaction, the pragma can fail at once with
+    "database is locked" instead of waiting (seen as a rare failure when two
+    stores opened one new file together). So the wait is done here. A file
+    that is already in WAL mode is left alone, which is every open after the
+    first and needs no lock at all.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT_S
+    while True:
+        try:
+            if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal":
+                return
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error).lower() or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 def migrate(path: Path, folder: Path = MIGRATIONS_DIR) -> list[int]:
     """Apply the migrations the database at `path` does not have yet; return their versions.
 
@@ -158,7 +182,7 @@ def migrate(path: Path, folder: Path = MIGRATIONS_DIR) -> list[int]:
 
     conn = _connect(path)
     try:
-        conn.execute("PRAGMA journal_mode = WAL")
+        _set_wal(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
             has_marker = conn.execute(
