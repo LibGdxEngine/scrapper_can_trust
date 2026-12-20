@@ -16,6 +16,40 @@ Newest section last. API notes are at the end.
 - **The provider keys are force-set to sentinels in `tests/conftest.py`** (`OPENROUTER_API_KEY`, `TREG_TOKEN`), so a real key can never be used by a test and leak tests have an exact string to look for. The two older keys keep `setdefault`, as before.
 - **Ralph's feedback baseline** was recorded on the untouched tree: pytest clean, ruff and mypy not installed yet. The gate for every milestone is `omc ralph verify`, which runs pytest, `ruff check .` and `mypy`.
 
+## M1 Storage (2026-12-20)
+
+- **Timestamps are Unix seconds (REAL)**, as `marketing/web/db.py` already stores them, including `schema_migrations.applied_at`.
+- **One short connection per operation**, not one shared connection behind a lock. The terminal and the web server are two processes, so SQLite's locking has to serialise writers anyway; nothing stays open between calls, which Windows needs to delete a temp folder. Every write is `BEGIN IMMEDIATE`.
+- **All pending migrations run in one immediate transaction**, and the applied versions are read inside it, so a second process waits and then finds nothing to do. A failure rolls back everything.
+- **`CREATE TABLE` without `IF NOT EXISTS`**, so a clashing table name fails loudly instead of being skipped.
+- **Run totals are recomputed, not accumulated.** `add_step` sets `goal_runs.cost_usd` to `SUM(goal_steps.cost_usd)` in the same transaction, so "run cost equals the sum of step costs" is exact, not subject to float drift.
+- **Outbox inserts use `ON CONFLICT DO NOTHING`, not `INSERT OR IGNORE`.** Both skip a duplicate, but `OR IGNORE` would also silently skip a CHECK violation such as `dry_run = 0`, which must fail loudly.
+- **`approvals.decision_json` was added** (not in the plan's column list). It records what exactly was approved, for example the subset of item keys.
+- **No CHECK on `goal_items.status`**: the plan lists values for leads only. `deleted` can be set only by `tombstone_item`, and a deleted row's status cannot be changed.
+- **A lead keeps the run that first created it** (`run_id`), its `created_at` and its owner-set status when a later run saves it again.
+- **Server start changes only `queued` and `running` runs to `interrupted`.** A `waiting_approval` run stays: its state is the approval row.
+- **Several approvals of one run can be pending at once**, because delivery asks once per channel.
+- **The migration guard is a regex over SQL with comments removed.** A migration therefore cannot contain an `ON DELETE` clause or a string literal with the word DELETE; none needs one, since rows are never removed.
+- **Triggers are refused in migrations**: the statement splitter does not handle `;` inside a trigger body.
+
+## M2 Provider layer (2026-12-20)
+
+- **No OpenRouter price is shipped in code.** Current OpenRouter prices were not read from a source and must not be written from memory. An `openrouter:` model is usable once `MARKETING_MODEL_PRICES` prices it (JSON, shown in `.env.example`); until then it is refused.
+- **Goal models fail closed on any unpriced model**, Anthropic included (`goal_model` calls `require_price`). Only `make_model` keeps today's behaviour for a bare `claude-*` id on the three older agents.
+- **`GOAL_MODEL__<KEY>` replaces the model for every role of that goal.** The key is upper-cased; other characters become `_`.
+- **Defaults:** `GOAL_MODEL=anthropic:claude-sonnet-5-5`, `GOAL_MODEL_FAST=anthropic:claude-haiku-5-5`, `GOAL_MODEL_WRITER` = `GOAL_MODEL`, `GOAL_MAX_TOKENS=4096`. Read at call time, so a changed value needs no code change and no re-import.
+- **`ChatOpenRouter` keeps `max_retries=2`** (its default: about 300 s of retrying, close to ChatAnthropic's 6 attempts) and its default attribution headers.
+- **The tracker learns the requested model from callback metadata** (`ls_provider`, `ls_model_name`, which langchain-core fills from each model's `_get_ls_params`). Cost order: provider-reported, then requested spec, then the name in the response (the older agents' rule, kept so their totals do not change).
+- **A model call's reservation ends with `release()`, a tool's with `settle(actual)`.** The callback already records a model call's cost; settling it too would count it twice.
+- **The treg endpoint allowlist is fixed in code** (maps, web search, page extract, organic search) and cannot be widened by env. The plan's fallback "endpoint ids in env" was for unknown ids; the ids are documented now, and an env-widened list could reach the person finders.
+- **treg: one request per call, no automatic retry.** Every call carries an `Idempotency-Key` and `X-Treg-Route-Max-Cost` (`TREG_MAX_COST_PER_CALL_USD`, default 0.05). A timeout raises with the key so the caller can decide.
+- **treg reservation estimates are about ten times the catalog prices** (maps 0.003, web search 0.01, extract 0.005, organic 0.005), because the catalog says costs vary.
+- **`IMAGE_PROVIDER` and `VIDEO_PROVIDER` have no default.** A placeholder image must be a choice, so an unset provider is a configuration error naming both options. `IMAGE_ESTIMATED_USD` (0.10) and `VIDEO_ESTIMATED_USD` (2.00) are the reservation, and the cost used when the provider reports none.
+- **The OpenRouter key is sent only to `openrouter.ai` hosts.** Video polling and download URLs come from the response; a URL on another host gets no `Authorization` header, and redirects are not followed.
+- **The image adapter checks the decoded bytes** (PNG, JPEG or WebP header) and raises on anything else.
+- **`tests/test_ground.py` treats `TOKEN` but not `TOKENS` as a secret name**, so `GOAL_MAX_TOKENS=4096` can be shown in `.env.example`.
+- **Risk 15 did not happen:** a deep agent compiles with a `ChatOpenRouter` model.
+
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
 ### treg.to
@@ -49,13 +83,14 @@ Sources: `https://openrouter.ai/docs/llms.txt` and the pages it lists for image 
 
 ### langchain-openrouter (`ChatOpenRouter`)
 
-Sources: `https://docs.langchain.com/oss/python/integrations/chat/openrouter` and the package source on the `master` branch. **To be confirmed against the installed 0.3.0 source in M2.**
+Sources: `https://docs.langchain.com/oss/python/integrations/chat/openrouter`, the package source on the `master` branch, and (M2) the installed 0.3.0 source, which confirmed the notes below with one correction.
 
 - `ChatOpenRouter(model=..., api_key=..., base_url=..., temperature=..., max_tokens=..., max_retries=2, timeout=<ms>, ...)`. The key comes from `OPENROUTER_API_KEY`; construction fails without it.
 - `max_retries` is not an attempt count: each unit adds about 150 s to the SDK's retry time budget.
 - By default it sends attribution headers `HTTP-Referer: https://docs.langchain.com` and `X-Title: LangChain` (`app_url`, `app_title`; env `OPENROUTER_APP_URL`, `OPENROUTER_APP_TITLE`). They say nothing about this project and are left at their defaults.
-- The message carries `usage_metadata` (`input_tokens`, `output_tokens`, `total_tokens`) and, in `response_metadata`, `model_provider: "openrouter"` plus `cost` and `cost_details` when OpenRouter returns them. On the non-streaming path the model name is in `llm_output["model_name"]`, not on the message.
+- The message carries `usage_metadata` (`input_tokens`, `output_tokens`, `total_tokens`) and, in `response_metadata`, `model_provider: "openrouter"` plus `cost` and `cost_details` when OpenRouter returns them. Correction from the installed source and a mocked call: through langchain-core 1.8.5 the message's `response_metadata` also holds `model_name` (the id OpenRouter answered with, which can be a dated or routed id), `id`, `created`, `object` and `finish_reason`; `llm_output["model_name"]` holds it too.
 - `bind_tools`, `with_structured_output` and streaming are supported. `_llm_type` is `openrouter-chat`.
+- The `openrouter` SDK validates responses strictly: a chat completion without a `system_fingerprint` key (null is accepted) raises `ResponseValidationError`. Tests inject a transport with `ChatOpenRouter(client=openrouter.OpenRouter(..., client=httpx.Client(transport=...)))`.
 
 ### Deep Agents
 

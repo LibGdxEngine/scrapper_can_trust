@@ -48,6 +48,9 @@ python_version = "3.15"
 files = [
     "marketing/providers",
     "marketing/goals",
+    "marketing/core/store.py",
+    "marketing/core/text.py",
+    "marketing/core/profile.py",
 ]
 follow_imports = "silent"
 ignore_missing_imports = true
