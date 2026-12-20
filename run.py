@@ -6,6 +6,15 @@
     python run.py ads --client acme          # research -> campaigns; you sign in, you approve
     python run.py ads --client acme --no-browser   # only the plan, clients/acme/ads/plan.md
     python run.py --intake --client acme     # client questions -> clients/acme/brand.md
+
+Goals (marketing/goals/cli.py has the whole list of commands):
+
+    python run.py goals --list
+    python run.py goal find_leads --client acme --input industry="coffee shops" --input count=5
+    python run.py goal --client acme --runs
+    python run.py goal --client acme --approve 12 [--items k1,k2]    # or --reject 12
+    python run.py goal --client acme --resume 7      # --stop 7, --redeliver 7
+    python run.py leads --client acme [--set-status KEY contacted] [--delete KEY]
 """
 
 import argparse
@@ -55,7 +64,15 @@ def run_intake(workspace: Workspace, store: Store | None = None) -> None:
         print("Goal runs need these answers too: " + ", ".join(missing) + ".")
 
 
+GOAL_COMMANDS = ("goals", "goal", "leads")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in GOAL_COMMANDS:
+        # Their own parsers: the agent parser below takes `agent` as a free word
+        # and `--list` means "list the agents", which `goals --list` must not.
+        from marketing.goals import cli
+        sys.exit(cli.main(sys.argv[1:]))
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("agent", nargs="?", help="agent name (see --list)")
