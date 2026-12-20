@@ -234,3 +234,133 @@ def test_fake_video_and_video_provider_factory(monkeypatch):
         video_provider()
     monkeypatch.setenv("VIDEO_MODEL", "google/veo-3.1")
     assert isinstance(video_provider(), OpenRouterVideos)
+
+
+# ---- money on errors: never $0, never dropped ---------------------------------------------
+
+def failing_transport(error: Exception) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise error
+    return httpx.MockTransport(handler)
+
+
+def test_image_error_before_any_request_was_sent_says_nothing_was_sent():
+    client = OpenRouterImages("m/x", transport=failing_transport(httpx.ConnectError("refused")))
+    with pytest.raises(MediaProviderError) as caught:
+        client.generate("p")
+    assert caught.value.request_sent is False and caught.value.cost_usd is None
+    with pytest.raises(MediaConfigError):  # configuration: unchanged, raised before any request
+        OpenRouterImages("")
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("cut")])
+def test_image_transport_error_after_sending_may_be_charged(error):
+    client = OpenRouterImages("m/x", transport=failing_transport(error))
+    with pytest.raises(MediaProviderError) as caught:
+        client.generate("p")
+    assert caught.value.request_sent is True and caught.value.cost_usd is None
+
+
+def _image_body(b64: str | None = None, cost: float | None = None) -> dict:
+    body = fixture("openrouter_image.json")
+    if b64 is not None:
+        body["data"][0]["b64_json"] = b64
+    if cost is None:
+        body.pop("usage", None)
+    else:
+        body["usage"] = {"cost": cost}
+    return body
+
+
+@pytest.mark.parametrize(("response", "cost"), [
+    (httpx.Response(200, json=_image_body("bm90IGFuIGltYWdl", cost=0.04)), 0.04),   # not an image, cost known
+    (httpx.Response(200, json=_image_body("bm90IGFuIGltYWdl")), None),              # not an image, no cost
+    (httpx.Response(200, json=_image_body("%%%not base64%%%", cost=0.05)), 0.05),   # undecodable
+    (httpx.Response(200, json={"data": [], "usage": {"cost": 0.02}}), 0.02),        # no image
+    (httpx.Response(200, text="<html>gateway</html>"), None),                       # not JSON
+    (httpx.Response(500, json={"error": {"message": "boom"}}), None),               # refused
+])
+def test_image_error_after_the_request_left_carries_its_cost(response, cost):
+    transport, _ = recorder([response])
+    with pytest.raises(MediaProviderError) as caught:
+        OpenRouterImages("m/x", transport=transport).generate("p")
+    assert caught.value.request_sent is True
+    assert caught.value.cost_usd == (pytest.approx(cost) if cost is not None else None)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_video_redirect_on_poll_is_an_error_not_an_empty_success(status):
+    location = f"https://evil.example/steal?sig=SECRET{status}"
+    client, seen, _ = video_client([
+        httpx.Response(202, json=fixture("openrouter_video_submit.json")),
+        httpx.Response(status, headers={"Location": location}),
+    ])
+    with pytest.raises(MediaProviderError) as caught:
+        client.generate("p")
+    message = str(caught.value)
+    assert caught.value.status == status and f"HTTP {status}" in message
+    assert KEY not in message and "SECRET" not in message and "evil.example" not in message
+    assert caught.value.request_sent is True  # the job was submitted
+    assert all(r.url.host != "evil.example" for r in seen)
+
+
+@pytest.mark.parametrize("status", [302, 204, 199])
+def test_video_download_outside_2xx_or_empty_is_an_error(status):
+    completed = fixture("openrouter_video_completed.json")
+    completed["unsigned_urls"] = ["https://cdn.example/v/vid_123.mp4?X-Amz-Signature=SECRETSIG"]
+    client, _, _ = video_client([
+        httpx.Response(202, json={**fixture("openrouter_video_submit.json"), "status": "completed",
+                                  "unsigned_urls": completed["unsigned_urls"], "usage": {"cost": 1.25}}),
+        httpx.Response(status, headers={"Location": "https://other.example/x?sig=SECRETSIG"}),
+    ])
+    with pytest.raises(MediaProviderError) as caught:
+        client.generate("p")
+    message = str(caught.value)
+    assert f"HTTP {status}" in message and "SECRETSIG" not in message and KEY not in message
+    assert caught.value.request_sent is True and caught.value.cost_usd == pytest.approx(1.25)
+
+
+def test_video_download_with_an_empty_body_is_an_error():
+    client, _, _ = video_client([
+        httpx.Response(202, json={**fixture("openrouter_video_submit.json"), "status": "completed",
+                                  "unsigned_urls": ["https://openrouter.ai/api/v1/videos/vid_123/content"]}),
+        httpx.Response(200, content=b""),
+    ])
+    with pytest.raises(MediaProviderError, match="empty body") as caught:
+        client.generate("p")
+    assert caught.value.request_sent is True and caught.value.cost_usd is None
+
+
+def test_failed_video_job_with_unknown_cost_is_none_not_zero():
+    failed = {k: v for k, v in fixture("openrouter_video_failed.json").items() if k != "usage"}
+    client, _, _ = video_client([httpx.Response(202, json=fixture("openrouter_video_submit.json")),
+                                 httpx.Response(200, json=failed)])
+    with pytest.raises(VideoJobFailed) as caught:
+        client.generate("p")
+    assert caught.value.cost_usd is None and caught.value.job_id == "vid_123"
+    assert caught.value.request_sent is True
+    assert "estimate" in VideoJobFailed.__doc__ and "None" in VideoJobFailed.__doc__
+
+
+def test_video_not_ready_carries_job_id_and_cost():
+    client, _, _ = video_client([httpx.Response(202, json=fixture("openrouter_video_submit.json")),
+                                 httpx.Response(200, json=fixture("openrouter_video_in_progress.json"))],
+                                max_polls=1)
+    with pytest.raises(VideoNotReady) as caught:
+        client.generate("p")
+    assert caught.value.job_id == "vid_123" and caught.value.cost_usd is None and caught.value.request_sent
+    assert "estimate" in VideoNotReady.__doc__ and "None" in VideoNotReady.__doc__
+    in_progress = {**fixture("openrouter_video_in_progress.json"), "usage": {"cost": 0.4}}
+    client, _, _ = video_client([httpx.Response(202, json=fixture("openrouter_video_submit.json")),
+                                 httpx.Response(200, json=in_progress)], max_polls=1)
+    with pytest.raises(VideoNotReady) as caught:
+        client.generate("p")
+    assert caught.value.cost_usd == pytest.approx(0.4)
+
+
+def test_video_submit_that_never_left_says_so():
+    transport = failing_transport(httpx.ConnectError("refused"))
+    client = OpenRouterVideos("google/veo-3.1", transport=transport, sleep=lambda s: None)
+    with pytest.raises(MediaProviderError) as caught:
+        client.generate("p")
+    assert caught.value.request_sent is False

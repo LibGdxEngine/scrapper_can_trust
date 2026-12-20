@@ -27,6 +27,7 @@ import httpx
 
 from marketing.core import settings  # noqa: F401  (loads .env before the os.getenv below)
 from marketing.providers.image import (
+    NOT_SENT_ERRORS,
     OPENROUTER_BASE_URL,
     MediaConfigError,
     MediaProviderError,
@@ -43,20 +44,32 @@ DEFAULT_POLL_SECONDS = 10.0
 
 
 class VideoJobFailed(MediaProviderError):
-    """The job ended failed, cancelled or expired. cost_usd is what was charged anyway (0.0 if unknown)."""
+    """The job ended failed, cancelled or expired. A failed job may still be charged.
 
-    def __init__(self, message: str, *, job_id: str, final_status: str, cost_usd: float) -> None:
-        super().__init__(message)
+    cost_usd is the cost OpenRouter reported for the job, or None when it
+    reported none: None means unknown, not free. Settle the reservation with
+    the estimate (the provider's estimated_usd); do not release it and do not
+    record $0. request_sent is always True (the job was submitted).
+    """
+
+    def __init__(self, message: str, *, job_id: str, final_status: str,
+                 cost_usd: float | None = None) -> None:
+        super().__init__(message, cost_usd=cost_usd, request_sent=True)
         self.job_id = job_id
         self.final_status = final_status
-        self.cost_usd = cost_usd
 
 
 class VideoNotReady(MediaProviderError):
-    """The bounded number of polls ran out. The job may still finish: poll job_id later."""
+    """The bounded number of polls ran out. The job may still finish: poll job_id later.
 
-    def __init__(self, message: str, *, job_id: str, last_status: str) -> None:
-        super().__init__(message)
+    The job was submitted, so it may be charged: cost_usd is the cost reported
+    so far, or None (unknown, usually). None means: settle the reservation
+    with the estimate (estimated_usd), do not release it; a later poll of
+    job_id can tell the real cost. request_sent is always True.
+    """
+
+    def __init__(self, message: str, *, job_id: str, last_status: str, cost_usd: float | None = None) -> None:
+        super().__init__(message, cost_usd=cost_usd, request_sent=True)
         self.job_id = job_id
         self.last_status = last_status
 
@@ -151,16 +164,33 @@ class OpenRouterVideos:
             return {"Authorization": f"Bearer {self.__key}"}
         return {}
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    def _request(self, method: str, url: str, *, paid: bool = False, **kwargs: Any) -> httpx.Response:
+        """One request. Any answer outside 2xx raises, a 3xx included: redirects
+        are not followed (the key must not travel to another host), and a 3xx
+        read as success would be a video of zero bytes. The message names the
+        status, never the key or the URL (a signed URL's query is a credential).
+
+        paid: this request is the one that is charged (the submit); its errors
+        then say whether it left (MediaProviderError.request_sent).
+        """
         try:
             response = self._http.request(method, url, headers=self._headers(url), **kwargs)
-        except httpx.TimeoutException:
-            raise MediaProviderError(f"OpenRouter video {method} timed out.") from None
-        except httpx.HTTPError as exc:
+        except NOT_SENT_ERRORS as exc:
             raise MediaProviderError(f"OpenRouter could not be reached ({type(exc).__name__}).") from None
-        if response.status_code >= 400:
-            raise MediaProviderError(f"OpenRouter refused the video request (HTTP {response.status_code}): "
-                                     f"{error_message(response, self.__key)}", status=response.status_code)
+        except httpx.TimeoutException:
+            raise MediaProviderError(f"OpenRouter video {method} timed out.", request_sent=paid) from None
+        except httpx.HTTPError as exc:
+            raise MediaProviderError(f"OpenRouter video {method} failed ({type(exc).__name__}).",
+                                     request_sent=paid) from None
+        status = response.status_code
+        if 300 <= status < 400:
+            raise MediaProviderError(f"OpenRouter answered the video {method} with a redirect "
+                                     f"(HTTP {status}), which is not followed: the request has no result.",
+                                     status=status, request_sent=paid)
+        if not 200 <= status < 300:
+            raise MediaProviderError(f"OpenRouter refused the video request (HTTP {status}): "
+                                     f"{error_message(response, self.__key)}", status=status,
+                                     request_sent=paid)
         return response
 
     def submit(self, prompt: str, *, duration: int | None = None, resolution: str | None = None,
@@ -170,11 +200,15 @@ class OpenRouterVideos:
                             ("aspect_ratio", aspect_ratio), ("seed", seed)):
             if value is not None:
                 body[name] = value
-        response = self._request("POST", urljoin(self.base_url, "videos"), json=body)
+        response = self._request("POST", urljoin(self.base_url, "videos"), paid=True, json=body)
         try:
             return _job(response.json())
         except ValueError:
-            raise MediaProviderError("OpenRouter returned a video job that is not JSON.") from None
+            raise MediaProviderError("OpenRouter returned a video job that is not JSON.",
+                                     request_sent=True) from None
+        except MediaProviderError as exc:
+            exc.request_sent = True  # the submit was answered: a job may exist and be charged
+            raise
 
     def poll(self, job: VideoJob | str) -> VideoJob:
         """The job's current state (one request)."""
@@ -193,26 +227,41 @@ class OpenRouterVideos:
         if job.status != "completed" or not job.urls:
             raise MediaProviderError(f"video job {job.id} has nothing to download (status {job.status}).")
         response = self._request("GET", job.urls[0])
+        if not response.content:
+            raise MediaProviderError(f"video job {job.id}: the download answered HTTP {response.status_code} "
+                                     "with an empty body.", status=response.status_code)
         media_type = response.headers.get("Content-Type", "video/mp4").split(";")[0].strip() or "video/mp4"
         return response.content, media_type
 
     def generate(self, prompt: str, *, duration: int | None = None, resolution: str | None = None,
                  aspect_ratio: str | None = None) -> GeneratedVideo:
-        """Submit, poll at most max_polls times (sleeping poll_seconds between), download."""
+        """Submit, poll at most max_polls times (sleeping poll_seconds between), download.
+
+        Every error after the submit was answered carries request_sent=True and
+        the job's reported cost, or None (see MediaProviderError).
+        """
         job = self.submit(prompt, duration=duration, resolution=resolution, aspect_ratio=aspect_ratio)
-        for _ in range(self.max_polls):
-            if job.final:
-                break
-            self.sleep(self.poll_seconds)
-            job = self.poll(job)
-        if not job.final:
-            raise VideoNotReady(f"video job {job.id} was still {job.status!r} after {self.max_polls} polls; "
-                                "poll it again later.", job_id=job.id, last_status=job.status)
-        if job.status != "completed":
-            raise VideoJobFailed(f"video job {job.id} ended {job.status}"
-                                 f"{': ' + job.error if job.error else ''}.", job_id=job.id,
-                                 final_status=job.status, cost_usd=job.cost_usd or 0.0)
-        data, media_type = self.download(job)
+        try:
+            for _ in range(self.max_polls):
+                if job.final:
+                    break
+                self.sleep(self.poll_seconds)
+                job = self.poll(job)
+            if not job.final:
+                raise VideoNotReady(f"video job {job.id} was still {job.status!r} after {self.max_polls} "
+                                    "polls; poll it again later.", job_id=job.id, last_status=job.status,
+                                    cost_usd=job.cost_usd)
+            if job.status != "completed":
+                raise VideoJobFailed(f"video job {job.id} ended {job.status}"
+                                     f"{': ' + job.error if job.error else ''}.", job_id=job.id,
+                                     final_status=job.status, cost_usd=job.cost_usd)
+            data, media_type = self.download(job)
+        except MediaProviderError as exc:
+            # A poll or download error after a submitted job: the job may be charged.
+            exc.request_sent = True
+            if exc.cost_usd is None:
+                exc.cost_usd = job.cost_usd
+            raise
         reported = job.cost_usd is not None
         return GeneratedVideo(data=data, media_type=media_type,
                               cost_usd=job.cost_usd if job.cost_usd is not None else self.estimated_usd,

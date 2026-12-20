@@ -244,3 +244,36 @@ def test_fixtures_are_marked_unverified():
     for path in FIXTURES.glob("treg_*.json"):
         data = json.loads(path.read_text(encoding="utf-8"))
         assert data["_unverified"] is True and "not recorded" in data["_note"], path.name
+
+
+# ---- cost: a missing header is never $0 -------------------------------------------------
+
+@pytest.mark.parametrize("endpoint", sorted(ALLOWED_ENDPOINTS))
+@pytest.mark.parametrize("header", [None, "", "abc", "-5", "1.5"])
+def test_missing_or_unparsable_cost_header_is_the_estimate_and_flagged(endpoint, header):
+    headers = {} if header is None else {"X-Treg-Cost-Micro": header}
+    result = Recorder(body=fixture("treg_search.json"), headers=headers).client().call(endpoint, {"q": "x"})
+    assert result.cost_usd == ESTIMATED_COST_USD[endpoint] > 0
+    assert result.cost_reported is False
+
+
+def test_a_cache_hit_without_the_header_is_not_free():
+    result = Recorder(body=fixture("treg_maps.json"), headers={"X-Treg-Cache": "hit"}).client().call(
+        "treg.google.serp.maps", {"q": "x"})
+    assert result.cached and result.cost_usd == ESTIMATED_COST_USD["treg.google.serp.maps"]
+    assert not result.cost_reported
+
+
+def test_a_reported_cost_including_zero_is_kept_and_flagged_reported():
+    replay = Recorder(body=fixture("treg_maps.json"),
+                      headers={"X-Treg-Cost-Micro": "0", "X-Treg-Idempotent-Replay": "true",
+                               "X-Treg-Cache": "hit"}).client().call("treg.google.serp.maps", {"q": "x"})
+    assert replay.cost_usd == 0.0 and replay.cost_reported and replay.replayed
+    paid = Recorder(body=fixture("treg_maps.json"),
+                    headers={"X-Treg-Cost-Micro": "890"}).client().call("treg.web.search", {"q": "x"})
+    assert paid.cost_usd == pytest.approx(0.00089) and paid.cost_reported
+
+
+def test_convenience_methods_say_they_drop_the_cost():
+    for method in (TregClient.find_places, TregClient.search, TregClient.extract):
+        assert "call(" in method.__doc__ and "money" in method.__doc__

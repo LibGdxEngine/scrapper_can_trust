@@ -138,7 +138,17 @@ _CODE_CLASSES: dict[str, type[TregError]] = {
 
 @dataclass(frozen=True)
 class TregResult:
-    """One successful call. cost_usd is 0.0 when treg sent no cost header (unmetered or replayed)."""
+    """One successful call.
+
+    cost_usd is the call's cost. cost_reported says where it comes from:
+    - True: treg's `X-Treg-Cost-Micro` header (0 on a replayed or unmetered
+      call that says so), or an idempotent replay without the header (treg
+      documents a replay as free, DECISIONS.md "treg.to");
+    - False: the header was missing or unparsable, so cost_usd is the
+      endpoint's ESTIMATED_COST_USD. A call that may have been charged is
+      never counted as $0 (plan, "Prices fail closed"); the caller records
+      the estimate and can say the figure is not treg's.
+    """
 
     endpoint: str
     output: Any
@@ -150,6 +160,7 @@ class TregResult:
     empty: bool
     replayed: bool
     idempotency_key: str
+    cost_reported: bool = True
 
 
 @dataclass(frozen=True)
@@ -398,10 +409,19 @@ class TregClient:
         body = body if isinstance(body, Mapping) else {"output": body}
         found_meta = body.get("_treg")
         meta: Mapping[str, Any] = found_meta if isinstance(found_meta, Mapping) else {}
+        replayed = response.headers.get("X-Treg-Idempotent-Replay", "").lower() == "true"
         try:
-            cost = int(response.headers["X-Treg-Cost-Micro"]) / 1_000_000
+            micro = int(response.headers["X-Treg-Cost-Micro"])
         except (KeyError, ValueError):
-            cost = 0.0
+            micro = None
+        if micro is not None and micro >= 0:
+            cost, reported = micro / 1_000_000, True
+        elif micro is None and replayed:
+            cost, reported = 0.0, True  # a replay is free (DECISIONS.md, "treg.to")
+        else:
+            # Missing or unusable header: the call may have been charged, and 0.0
+            # would let it slip past the budget. The estimate stands in for it.
+            cost, reported = ESTIMATED_COST_USD[endpoint], False
         output = body.get("output")
         lists = [v for v in output.values() if isinstance(v, list)] if isinstance(output, Mapping) else []
         empty = (response.headers.get("X-Treg-Result-State") == "empty"
@@ -410,11 +430,10 @@ class TregClient:
         served_by = (response.headers.get("X-Treg-Served-By") or _text(meta.get("served_by"))
                      or _text(meta.get("provider")))
         return TregResult(
-            endpoint=endpoint, output=output, raw=body.get("raw"), cost_usd=max(cost, 0.0),
+            endpoint=endpoint, output=output, raw=body.get("raw"), cost_usd=cost,
             call_id=response.headers.get("X-Treg-Call-Id") or _text(meta.get("call_id")),
             served_by=served_by, cached=response.headers.get("X-Treg-Cache", "").lower() == "hit",
-            empty=empty, replayed=response.headers.get("X-Treg-Idempotent-Replay", "").lower() == "true",
-            idempotency_key=key)
+            empty=empty, replayed=replayed, idempotency_key=key, cost_reported=reported)
 
     # ---- typed convenience methods ---------------------------------------
     # They drop the call's cost; a caller that counts money uses call() and
@@ -422,16 +441,22 @@ class TregClient:
 
     def find_places(self, q: str, *, country: str = "us", language: str = "en",
                     idempotency_key: str | None = None) -> list[Place]:
+        """Business listings for `q`. Drops the call's cost: code that counts
+        money must use call(MAPS, ...) and places_from() instead."""
         result = self.call(MAPS, {"q": q, "country": country, "language": language},
                            idempotency_key=idempotency_key)
         return places_from(result)
 
     def search(self, q: str, *, limit: int = 10, contents: bool = False,
                idempotency_key: str | None = None) -> list[SearchResult]:
+        """Web search results for `q`. Drops the call's cost: code that counts
+        money must use call(WEB_SEARCH, ...) and search_results_from() instead."""
         result = self.call(WEB_SEARCH, {"q": q, "limit": limit, "contents": contents},
                            idempotency_key=idempotency_key)
         return search_results_from(result)
 
     def extract(self, url: str, *, idempotency_key: str | None = None) -> list[Page]:
+        """The pages read from `url`. Drops the call's cost: code that counts
+        money must use call(WEB_EXTRACT, ...) and pages_from() instead."""
         result = self.call(WEB_EXTRACT, {"url": url}, idempotency_key=idempotency_key)
         return pages_from(result, requested_url=url)

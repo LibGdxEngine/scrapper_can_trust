@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import math
 import os
@@ -38,11 +39,33 @@ class MediaConfigError(RuntimeError):
 
 
 class MediaProviderError(RuntimeError):
-    """The provider refused or failed a request. Never carries the API key."""
+    """The provider refused or failed a request. Never carries the API key.
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    Money (plan, "Prices fail closed": what may have been charged is never
+    counted as $0 and never dropped):
+    - request_sent False: the paid request never left (the host could not be
+      reached, or the error came before the call). Nothing was charged: release
+      the reservation.
+    - request_sent True: the paid request (the image POST, the video submit)
+      reached the provider, so it may have been charged. cost_usd is the cost
+      the provider reported, or None when it is unknown: then settle the
+      reservation with the estimate (the provider's estimated_usd); never
+      release it and never record 0.
+    A refused request (HTTP 4xx/5xx) counts as sent: the code cannot tell
+    whether the provider charged for it.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None, cost_usd: float | None = None,
+                 request_sent: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        self.cost_usd = cost_usd
+        self.request_sent = request_sent
+
+
+# Transport errors raised before any byte of the request reached the provider.
+NOT_SENT_ERRORS: tuple[type[Exception], ...] = (httpx.ConnectError, httpx.ConnectTimeout,
+                                                httpx.UnsupportedProtocol)
 
 
 @dataclass(frozen=True)
@@ -156,26 +179,36 @@ class OpenRouterImages:
         try:
             response = self._http.post("/images", json=body,
                                        headers={"Authorization": f"Bearer {self.__key}"})
+        except NOT_SENT_ERRORS as exc:
+            raise MediaProviderError(f"OpenRouter could not be reached ({type(exc).__name__}); "
+                                     "nothing was sent.") from None
         except httpx.TimeoutException:
-            raise MediaProviderError("OpenRouter image request timed out; it may still be charged.") from None
+            raise MediaProviderError("OpenRouter image request timed out; it may still be charged.",
+                                     request_sent=True) from None
         except httpx.HTTPError as exc:
-            raise MediaProviderError(f"OpenRouter could not be reached ({type(exc).__name__}).") from None
+            raise MediaProviderError(f"OpenRouter image request failed ({type(exc).__name__}); "
+                                     "it may still be charged.", request_sent=True) from None
+        # From here on the request reached OpenRouter: every error carries what is
+        # known of its cost (usually nothing, so None) and request_sent=True.
+        payload: Any = None
+        with contextlib.suppress(ValueError):  # a body that is not JSON: payload stays None
+            payload = response.json()
+        cost = usage_cost(payload)
         if response.status_code >= 400:
             raise MediaProviderError(f"OpenRouter refused the image (HTTP {response.status_code}): "
-                                     f"{error_message(response, self.__key)}", status=response.status_code)
+                                     f"{error_message(response, self.__key)}", status=response.status_code,
+                                     cost_usd=cost, request_sent=True)
         try:
-            payload = response.json()
             item = payload["data"][0]
             data = base64.b64decode(item["b64_json"], validate=True)
         except (ValueError, KeyError, IndexError, TypeError, binascii.Error):
             raise MediaProviderError("OpenRouter returned no decodable image (data[0].b64_json).",
-                                     status=response.status_code) from None
+                                     status=response.status_code, cost_usd=cost, request_sent=True) from None
         sniffed = sniff_media_type(data)
         if sniffed is None:
             # Checked here so a broken file never reaches a client's post.
             raise MediaProviderError("OpenRouter returned bytes that are not a PNG, JPEG or WebP image.",
-                                     status=response.status_code)
-        cost = usage_cost(payload)
+                                     status=response.status_code, cost_usd=cost, request_sent=True)
         return GeneratedImage(data=data, media_type=sniffed,
                               cost_usd=cost if cost is not None else self.estimated_usd,
                               model=self.model, cost_reported=cost is not None)
