@@ -149,6 +149,127 @@ Foundation defects found by this goal, fixed outside the goal's own commit:
 - **`LanguageMatches` judged its fields as one text**, so one field in the wrong language could hide behind the others. Being fixed: a field that is clearly in another language fails the record; a field too short to judge does not.
 - **Two uses of one criterion in a goal had the same name in a report.** Being fixed with an optional label.
 
+## M6 Approval gate and outbox (2026-12-20)
+
+- **Delivery is asked also when a run ends `not_done`.** Complete records that pass the criteria are still offered; the reason the run is not done is in the approval payload (`run_reason`). Delivery never changes `done` / `not_done`.
+- **Not offered:** incomplete records, records failing a done criterion, records of a deleted parent, and anything whose dedupe key is already in the client's outbox from any run. Each gets a `skipped: <reason>` step row.
+- **A parent's status is set only while it is still `new`.** A status the owner set (`contacted`, `do_not_contact`) and a deleted lead are never overwritten by a delivery.
+- **Once delivery was asked, the executor never runs again for that run.** Answering and resuming only delivers and closes the run.
+- **A decided approval closes delivery for its items.** Asking again is the owner's explicit `redeliver`, which writes NEW approval rows, ignores the goal's `deliver` condition (it is still behind an approval), works on `done` and `not_done` runs, and parks the run as `waiting_approval`, so the run is the client's one unfinished run of its goal again until it is answered and resumed. With another unfinished run of that goal it is refused.
+- **Idempotence is held twice:** the sender's own check and the table's UNIQUE constraints on the item and on `(client, dedupe_key)`.
+- **The hash covers channel, dedupe key and payload**, by one function used when the question is formed and when the sender checks it. A field that is not delivered can change without voiding an approval.
+- **No live sender, by design.** `outbox.dry_run` can only be 1, `outbox.py` has no network code and reads no setting. A live sender would be a new table and module reading approved rows, not a flag.
+
+Review fixes for M5 (commit 4a381fb):
+
+- **`failed` is an open status.** `stop` closes a failed run, and a question left on a failed run can be answered.
+- **Asking and parking are one transaction** (`Store.park`). A pending question on any resumable run is reused, never duplicated.
+- **A model call cancelled or failing after it may have been sent is charged its estimate**, in a step row that says so. Only the ledger's own refusal and a connection that was never made cost nothing. It may over-charge a call the provider did not bill; under-charging was the worse error.
+- **The cost estimate counts each non-ASCII character as one token** (ASCII: two characters per token). It is an estimate, not a tokenizer; real spend is still checked after every call.
+
+Foundation seams added for the goals (in commit 8919c0c):
+
+- **`GoalRunner(services=...)`** reaches every run's tools; the runner's own entries cannot be replaced.
+- **`GoalSpec.preflight`**: configuration checks run at `start` (refusal, no run row) and again at `execute` (the run ends `failed` with the sentence). A preflight that raises is reported as a problem. Stored inputs that no longer validate also end the run `failed` instead of raising.
+- **`ItemSpec.order_by`**: the order of every output form. Without it the order is the save order.
+- **Criterion labels** are shown in reports and continuation text; two criteria a report could not tell apart are refused when the spec is built. The stored key stays the class name.
+
+## M14 Spec-only goals (2026-12-20)
+
+- **The list is the plan's nine, nothing merged, dropped or added:** market research report, competitor watch, ad campaign, SEO article series, landing page copy, email newsletter, review replies, short promo video, monthly performance report.
+- **Only `promo_video` consumes another goal** (a `map` over the content plan's `short_video` items). A spec-only goal may select only from a ready goal, so the others have no upstream; the ad campaign's ticket says to revisit that once research is a ready goal.
+- **`competitor_update` and `review_reply` are client-scoped**, so a later run does not report a change or answer a review twice. A quiet competitor gets a `no_change` record: a month with nothing new is a result.
+- **The ad campaign goal only plans.** It stays terminal-only because the owner must see the browser to sign in, and a shared server-side profile would put every web account into one person's ad accounts. Its ticket names what a goal would need: per-account browser profiles, the launch gate as approval points and a spend-cap criterion.
+- **Approval points:** promo video asks before spending on generation; ad campaign, newsletter and review replies deliver only behind an approval, and only when the `deliver` input is on (default off).
+- **Each goal's `todo` is its work ticket**, including the criteria that do not exist yet (a numeric comparison with an input, "this value appears in the source file", a date within a window, reply language equals review language, a video header check, several character limits) and that `Select` has no cap on how many records it takes.
+- **The refusal comes first:** starting a spec-only goal is refused before inputs, profile or prices are looked at.
+
+## M7 Terminal surface (2026-12-20)
+
+- **Approve and reject never resume a run.** They record the answer and print the resume command. Resuming can spend money (an approved budget pays for more model calls), so it stays the owner's own step.
+- **Exit codes:** 0 for `done`, `not_done`, `waiting_approval` and `stopped`; 1 for any refusal and for a run that ends `failed` or `stale`; 2 for a command line that cannot be read.
+- **`run.py` routes on the first word** (`goals`, `goal`, `leads`) before the agent parser, whose `--list` would otherwise answer `goals --list` with the agents. The older commands parse as before.
+- **Inputs are `--input name=value`**, repeatable; a list field is split on commas; everything else goes to the goal's input model as text, so the model's own validation writes the error message and no type rule is repeated in the terminal.
+- **Statuses an owner may set are `contacted`, `replied`, `do_not_contact`** (`leadbook.OWNER_STATUSES`). `new` and `approved_dry_run` are set by code only.
+- **Deleting a lead is a tombstone:** the data is emptied, the key is kept, and a later run cannot bring the lead back.
+- **Another client's run, approval or lead gets the same sentence as one that does not exist.**
+- **Lead operations live in `marketing/goals/leadbook.py`**, shared by the terminal and the web app.
+- Not covered: an item key containing a comma cannot be passed to `--items` (no current key has one); a real Ctrl+C during a segment was not tested.
+
+## Review of M6 and the fixes (2026-12-21)
+
+The independent review approved M6 and named five items, fixed in commit 0d9d0a4:
+
+- **A parent the owner closed is not delivered to.** Checked when a batch is formed and again by the sender. `do_not_contact` blocks delivery for every goal; beyond that, a status the goal's own selection would no longer take blocks it. The rule is the selection's filters, not a new field on the delivery point: who a goal writes to is stated once. The status the goal itself sets on delivery never blocks, or a lead's second channel would be refused after its first.
+- **The payload may take the parent record** (`payload(record, parent)`, also `dedupe_key`), read from the function's signature. The address a message goes to is now part of what the owner is shown and of the hash, so a lead re-collected with another contact voids the approval for that item.
+- **The parent status is one compare-and-set** (only while still `new`).
+- **`stop` closes the run's unanswered approvals in the same transaction**, as refused with a reply that says the run was stopped. No surface shows a question that cannot be answered.
+- **No tool or goal definition may name the outbox writer or an approval decision**; a test scans them.
+- Two read helpers for the surfaces: `runner.delivery_outcomes` (where each record's delivery stands and why) and `runner.redeliverable` (whether asking again would ask anything; writes nothing).
+
+Foundation defects found by Goals 2, 3 and 5, fixed in the same commit:
+
+- **A `map` agent was never shown the run's inputs.** The per-record message now carries them, fenced. Without this a real model could not see the requested channels, the ask, or the number of steps; the scripted tests passed regardless.
+- **`Select.skip(record, inputs)`**: a selected record can be set aside with a reason before any model call, listed in the output and the report. It does not settle the record for good and changes nothing about "done".
+- **Approval payloads keep the payload function's field order** (to, channel, subject, body); the hash does not depend on the order.
+- **A preflight may take the validated inputs**, so "images are on but no image provider is set" can refuse the start.
+- **`ItemSpec.file_fields_enabled_by`** switches the file requirement by a boolean input. It is per run, not per record. No ready goal uses it yet: Goal 5 needs a per-record rule (a post over the image cap has no file) and keeps its criteria for that.
+
+Known and left as it is:
+
+- **A `map` record message cannot carry related records of another goal.** Goal 3 therefore reads a lead's first messages through a free read tool, which costs one extra model call per lead. A `Select.context` hook would remove it.
+- **`Select.skip` has no lookup**, so Goal 3 cannot use it to set aside a lead with no first message; such a lead costs one read and one reply per run and is listed as `no_first_message`.
+- **A before-run approval's text cannot see the runner's services**, so Goal 5's images question shows the model and estimate from the environment settings.
+
+## M10 Goal 2, first-contact messages (2026-12-21)
+
+- **The model never writes an address.** The record has no `to`; the payload takes it by code from the lead's contact that fits the channel. A lead with no fitting contact cannot be delivered to.
+- **A lead is selected only when it has no message on any requested channel.** To add a channel later the owner asks for that channel alone.
+- **Excluded leads:** `do_not_contact`, deleted, and also `contacted` and `replied` (the owner already wrote to them).
+- **A message counts** when it is in a run that ended `done` or `not_done`, or it has an outbox row; messages of stale, stopped and failed runs do not.
+- **The goal has no tools.** The agent writes from the fenced lead record and looks nothing up.
+- **Leads with no fitting channel are listed as `no_channel`.**
+- **Key** `<lead key>#<channel>`; **dedupe key** `first_contact:<lead key>:<channel>`.
+- **Limits:** `max_steps` 200, `budget_usd` 1.50, `budget_step_usd` 1.50, `max_rounds` 1, role `writer`. About 3.5 model calls per lead; 10 leads on 2 channels is estimated at $0.77 (English) to $1.05 (Arabic) at the default model's price. An estimate from the test's call counts, not a measured run.
+- WhatsApp and LinkedIn first-contact rules are the platforms' and the owner's responsibility at send time; this phase only records approved text.
+
+## M11 Goal 3, follow-up sequence (2026-12-21)
+
+- **One sequence per lead, on the channel of its first message** (a message in the outbox first, else the channel order in `channels.py`).
+- **A lead with no first message is left out and listed as `no_first_message`.** A sequence with no earlier text would have to invent what it follows up.
+- **Leads whose first message was only approved in dry-run are marked in every record** (`lead_status`, checked against the store, and an `owner_note` written by code): the lead may never have received the first message.
+- **Similarity is checked after Arabic normalisation** and against all of the lead's first messages. A fully vowelled copy of the first message scores under 0.7 on raw text and 1.00 normalised, so the normalised check is the one that counts.
+- **The owner's schedule is enforced by code:** step k goes out k times the spacing after the first message.
+- **No invented events:** phrases such as "have not replied", "our call", "as discussed" are refused (English and Arabic).
+- **Delivery does not change the lead's status.** A lead with a sequence that counts is not selected again.
+- **Three new criteria:** `ExactPerReference`, `ParentStatus`, `ClosingLine`.
+- **Limits:** `max_steps` 200, `budget_usd` 1.50, `budget_step_usd` 1.50, `max_rounds` 1, role `writer`. 10 leads x 3 steps is about 35 model calls, estimated at $0.84 to $1.16.
+- Known limit: `ExactPerReference` cannot see the outbox, so if Goal 2's WhatsApp message to a lead was refused and its e-mail approved, a WhatsApp sequence would still pass the check; only the tool's answer points the agent to e-mail.
+
+## M13 Goal 5, post copy and images (2026-12-21)
+
+- **Images are off by default** and capped (default 8, at most 30). The cap is by selection order, enforced by the tool.
+- **The image prompt is in English.** Image models draw Arabic as broken letters; the text belongs in the caption. The style prefix is built by code from the profile's colours and style words and always ends with the no-text instruction; the model supplies only the scene, which is refused if it asks for words or is not in Latin script.
+- **At most two paid image requests per post per run.** An image already on disk is re-attached for free; a bad image (wrong header, short side under 512 px) is charged once and not kept.
+- **"Complete only with its image" is held by criteria on posts whose image was generated**, because the file switch on the item is per run and a post over the cap has no file.
+- **Hashtag caps are a house rule:** instagram 10, tiktok 5, facebook 3, linkedin 3, x 2.
+- **Dedupe key** `post:<record id>`; delivering a post does not change the plan item.
+- **Limits:** `max_steps` 260, `budget_usd` 2.5, `budget_step_usd` 2.0. Three model calls per post; 15 posts are estimated at $0.65 (English) to $0.90 (Arabic), plus images at the configured estimate (`IMAGE_ESTIMATED_USD`, default $0.10 each).
+- **No live image call was made.**
+
+## M9 Web surface (2026-12-21)
+
+- **An executing goal segment is the account's one active run**, together with agent runs. Parked, interrupted and failed goal runs do not count.
+- **At most 5 unfinished goal runs per account** (a constant). `failed` is not counted.
+- **A goal start uses one daily run; resume and redeliver do not**, like agent retries.
+- **The daily spend cap counts goal spend from every client**, terminal clients included, and reserves the remaining budget of each executing segment.
+- **Segment timeout:** `MARKETING_WEB_GOAL_SEGMENT_MINUTES` (default 30), counted from the moment the segment holds a slot. On timeout the run is `interrupted` with an explanation.
+- **Answering an approval only records the answer;** Resume is a separate button, as in the terminal.
+- **Another account's run, approval, lead or file is a 404 identical to a missing one.** Downloads are served only by fixed names from the run's own folder.
+- **Only http(s) values become links.** Right-to-left languages: ar, fa, he, ur, ps, sd, ug, yi, ckb, dv.
+- **The existing CSRF protection is used** (session token plus the same-origin check); nothing new was added.
+- The ads agent stays terminal-only.
+
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
 ### treg.to
