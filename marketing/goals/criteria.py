@@ -425,6 +425,72 @@ class ExactPerParent(Criterion):
         return [p.key for p in ctx.selected if not any(fits(p, ch) for ch in channels_)]
 
 
+@dataclass(frozen=True, kw_only=True)
+class ExactPerReference(Criterion):
+    """Exactly n records per selected upstream record that has a reference record, all on one of its channels.
+
+    The reference records are `ctx.related[reference_kind]` with the parent's
+    key as their parent_key: for a follow-up sequence, the first messages to
+    a lead, which are records of another goal's runs. Per selected parent
+    that has at least one: exactly n records, all with the same
+    `channel_field`, and a reference record on that channel (a follow-up
+    follows up a message that was written, on the channel it was written
+    on). A selected parent with no reference record expects nothing and is
+    listed with `exclusion_reason`, like ExactPerParent's `no_channel`. A
+    record whose parent is not selected, or has no reference, fails.
+    Failing keys are the records' keys and the keys of parents that miss
+    records, so a map run tries such a parent again.
+    """
+    description: ClassVar[str] = ("Exactly n records per selected record that has a reference record, "
+                                  "on its channel.")
+    n: int | Ref
+    reference_kind: str
+    channel_field: str = "channel"
+    exclusion_reason: str = "no_reference"
+
+    def kinds_needed(self) -> tuple[str, ...]:
+        return (self.reference_kind,)
+
+    def _check(self, ctx: CheckContext) -> CriterionResult:
+        n = int(resolve(self.n, ctx))
+        if self.reference_kind not in ctx.related:
+            raise Unresolved(f"related records of kind {self.reference_kind!r} were not loaded")
+        referenced: dict[str, set[str]] = defaultdict(set)
+        for ref in ctx.related[self.reference_kind]:
+            if ref.parent_key is not None:
+                referenced[ref.parent_key].add(_text(ref.data.get(self.channel_field)))
+        selected = [parent.key for parent in ctx.selected]
+        excluded = [key for key in selected if not referenced.get(key)]
+        expected = set(selected) - set(excluded)
+        by_parent: dict[str, list[Record]] = defaultdict(list)
+        failing: list[str] = []
+        problems: list[str] = []
+        for record in self.records(ctx):
+            if record.parent_key is None or record.parent_key not in expected:
+                failing.append(record.key)
+                problems.append(f"not expected: {record.key}")
+            else:
+                by_parent[record.parent_key].append(record)
+        for key in sorted(expected):
+            members = by_parent.get(key, [])
+            used = {_text(get_value(ctx, m, self.channel_field)) for m in members}
+            if len(members) != n:
+                problems.append(f"{key} has {len(members)}, exactly {n} required")
+            elif len(used) != 1:
+                problems.append(f"{key} uses {len(used)} channels ({', '.join(sorted(used))}), one required")
+            elif not used <= referenced[key]:
+                problems.append(f"{key} is on {', '.join(sorted(used))}, which has no {self.reference_kind}")
+            else:
+                continue
+            failing += [key, *(m.key for m in members)]
+        detail = problems[:10]
+        if excluded:
+            detail.append(f"{self.exclusion_reason}: {', '.join(excluded)}")
+        status: CheckStatus = FAILED if problems else PASSED
+        summary = "; ".join(detail) or f"{len(expected)} expected group(s) complete"
+        return self._result(status, summary, failing)
+
+
 def expected_post_count(posts_per_week: int, month: str | date) -> int:
     """posts per week x ceil(days in month / 7)."""
     year, mon = _year_month(month)
@@ -481,6 +547,33 @@ class MinLength(Criterion):
         for r in self.records(ctx):
             length = len(_text(get_value(ctx, r, self.field)).strip())
             verdicts.append((r, length >= n, f"{self.field} has {length} characters, at least {n} required"))
+        return self._per_record(verdicts)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ParentStatus(Criterion):
+    """A field holds the stored status of the record's parent (the selected upstream record).
+
+    For an owner who must be told something about the parent in each record,
+    e.g. a follow-up written for a lead whose first message was approved only
+    in a dry run (`approved_dry_run`). The model copies the status from the
+    record it was given; code checks the copy against the store, so the
+    statement the owner reads is the store's. A record with no selected
+    parent fails.
+    """
+    description: ClassVar[str] = "A field holds the parent record's status."
+    field: str
+
+    def _check(self, ctx: CheckContext) -> CriterionResult:
+        verdicts = []
+        for r in self.records(ctx):
+            parent = ctx.parent(r)
+            value = _text(get_value(ctx, r, self.field))
+            if parent is None:
+                verdicts.append((r, False, "has no selected parent"))
+                continue
+            verdicts.append((r, value == parent.status,
+                             f"{self.field} is {value!r}, the parent's status is {parent.status!r}"))
         return self._per_record(verdicts)
 
 
@@ -766,6 +859,51 @@ class OptOutLine(Criterion):
         for r in self.records(ctx):
             text = normalise_name(_text(get_value(ctx, r, self.field)))
             verdicts.append((r, any(p in text for p in normalised), f"{self.field} has no opt-out line"))
+        return self._per_record(verdicts)
+
+
+# Phrases that say a message is the last one, per language (data: extend
+# freely). Matched after normalise_name, like the opt-out phrases. None of
+# them is an opt-out phrase ("we will not contact you again"): the opt-out
+# line every e-mail ends with must not pass as a closing line.
+CLOSING_PHRASES: dict[str, tuple[str, ...]] = {
+    "en": ("last message", "final message", "last email", "final email", "last note", "final note",
+           "last time we write", "last time i write", "won't write again", "will not write again",
+           "won't follow up again", "will not follow up again", "this is the last"),
+    "ar": ("آخر رسالة", "الرسالة الأخيرة", "رسالتنا الأخيرة", "رسالتي الأخيرة", "آخر مرة نكتب",
+           "لن نكتب لكم مرة أخرى", "لن نراسلكم مرة أخرى", "لن نتابع مرة أخرى"),
+    "fr": ("dernier message", "dernier e-mail", "dernière fois", "ne vous écrirons plus",
+           "ne vous écrirai plus"),
+    "de": ("letzte nachricht", "letzte e-mail", "letztes mal", "nicht mehr schreiben",
+           "nicht erneut schreiben"),
+    # No other language: a phrase is not written here unless it is certain to be natural and correct.
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClosingLine(Criterion):
+    """The field says, in `language`, that this is the last message (CLOSING_PHRASES).
+
+    For the closing step of a follow-up sequence (`when=Where("is_closing",
+    (True,))`): the business should know it will not be written to again. A
+    language without phrases gives not_checked.
+    """
+    description: ClassVar[str] = "Says it is the last message."
+    field: str
+    language: str | Ref
+
+    def _check(self, ctx: CheckContext) -> CriterionResult:
+        lang = language_code(str(resolve(self.language, ctx)))
+        phrases = CLOSING_PHRASES.get(lang)
+        if not phrases:
+            return self._result(NOT_CHECKED, f"no closing phrases known for language {lang!r}",
+                                (r.key for r in self.records(ctx)))
+        normalised = [normalise_name(p) for p in phrases]
+        verdicts = []
+        for r in self.records(ctx):
+            text = normalise_name(_text(get_value(ctx, r, self.field)))
+            verdicts.append((r, any(p in text for p in normalised),
+                             f"{self.field} does not say it is the last message"))
         return self._per_record(verdicts)
 
 

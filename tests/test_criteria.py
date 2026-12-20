@@ -14,12 +14,14 @@ from marketing.goals.criteria import (
     AllowedValues,
     CategoryShare,
     CheckContext,
+    ClosingLine,
     ContainsName,
     Criterion,
     DatesInMonth,
     EveryValueUsed,
     ExactlyOneFlagged,
     ExactPerParent,
+    ExactPerReference,
     FileExists,
     ImageHeader,
     LanguageMatches,
@@ -32,6 +34,7 @@ from marketing.goals.criteria import (
     NoPlaceholder,
     NoRepeatInGroup,
     OptOutLine,
+    ParentStatus,
     ProfileLike,
     Record,
     RequiredFields,
@@ -591,6 +594,75 @@ def test_profile_protocol_accepts_an_object():
     assert isinstance(Profile(), ProfileLike)
     crit = LanguageMatches(fields=("body",), language=profile("language"))
     assert run(crit, records=[rec("a", {"body": "مرحبا بكم في مؤسسة الأمل"})], profile=Profile()).passed
+
+
+# --- criteria of the follow-up goal (M11) -------------------------------------------------
+
+
+def test_exact_per_reference_counts_steps_per_lead_with_a_first_message():
+    crit = ExactPerReference(n=inputs("steps"), reference_kind="message", exclusion_reason="no_first_message")
+    assert crit.kinds_needed() == ("message",)
+    leads = [rec("a"), rec("b"), rec("c")]
+    firsts = [rec("a#email", {"channel": "email"}, "a", kind="message"),
+              rec("a#whatsapp", {"channel": "whatsapp"}, "a", kind="message"),
+              rec("b#whatsapp", {"channel": "whatsapp"}, "b", kind="message")]
+
+    def steps(parent, channel, n=3):
+        return [rec(f"{parent}#step-{i}", {"channel": channel, "step": i}, parent) for i in range(1, n + 1)]
+
+    ok = run(crit, records=[*steps("a", "email"), *steps("b", "whatsapp")], selected=leads,
+             related={"message": firsts}, inputs=Inputs())
+    assert ok.status == PASSED and "no_first_message: c" in ok.detail
+    short = run(crit, records=[*steps("a", "email", 2), *steps("b", "whatsapp")], selected=leads,
+                related={"message": firsts}, inputs=Inputs())
+    assert short.status == FAILED and "a" in short.failing_keys
+    assert "a has 2, exactly 3 required" in short.detail
+    missing = run(crit, records=steps("a", "email"), selected=leads, related={"message": firsts},
+                  inputs=Inputs())
+    assert missing.status == FAILED and missing.failing_keys == ("b",)
+    mixed = [*steps("a", "email", 2), rec("a#step-3", {"channel": "whatsapp", "step": 3}, "a"),
+             *steps("b", "whatsapp")]
+    result = run(crit, records=mixed, selected=leads, related={"message": firsts}, inputs=Inputs())
+    assert result.status == FAILED and "uses 2 channels" in result.detail
+    # b's first message is on WhatsApp: an e-mail sequence follows up nothing
+    wrong = run(crit, records=[*steps("a", "email"), *steps("b", "email")], selected=leads,
+                related={"message": firsts}, inputs=Inputs())
+    assert wrong.status == FAILED and "b is on email, which has no message" in wrong.detail
+    # a lead with no first message, or one not selected, gets nothing
+    extra = run(crit, records=[*steps("a", "email"), *steps("b", "whatsapp"), *steps("c", "email", 1),
+                               *steps("z", "email", 1)],
+                selected=leads, related={"message": firsts}, inputs=Inputs())
+    assert extra.status == FAILED and {"c#step-1", "z#step-1"} <= set(extra.failing_keys)
+    assert run(crit, records=steps("a", "email"), selected=leads, inputs=Inputs()).status == NOT_CHECKED
+
+
+def test_parent_status_is_the_stored_status_of_the_selected_parent():
+    crit = ParentStatus(field="lead_status")
+    leads = [rec("a", status="approved_dry_run"), rec("b", status="contacted")]
+    good = [rec("a#1", {"lead_status": "approved_dry_run"}, "a"),
+            rec("b#1", {"lead_status": "contacted"}, "b")]
+    assert run(crit, records=good, selected=leads).status == PASSED
+    copied_wrong = [rec("a#1", {"lead_status": "contacted"}, "a")]
+    result = run(crit, records=copied_wrong, selected=leads)
+    assert result.status == FAILED and result.failing_keys == ("a#1",)
+    assert run(crit, records=[rec("z#1", {"lead_status": "contacted"}, "z")], selected=leads).status == FAILED
+
+
+def test_closing_line_by_language_and_not_an_opt_out_line():
+    crit = ClosingLine(field="body", language=profile("language"), when=Where("is_closing", (True,)))
+    last_en = rec("a", {"body": "Dear Acme team,\nThis is my last message about this.", "is_closing": True})
+    earlier = rec("b", {"body": "Hello again.", "is_closing": False})  # not the closing step: not checked
+    assert run(crit, records=[last_en, earlier], profile=EN_PROFILE).status == PASSED
+    optout = rec("c", {"body": "Hello.\nIf you would rather not hear from us, reply and we will not contact "
+                               "you again.", "is_closing": True})
+    assert run(crit, records=[optout], profile=EN_PROFILE).failing_keys == ("c",)
+    # Arabic, with diacritics and another alef form than the phrase list
+    last_ar = rec("d", {"body": "هذهِ آخِر رسالةٍ منّا بخصوص هذا الموضوع.", "is_closing": True})
+    assert run(crit, records=[last_ar], profile=AR_PROFILE).status == PASSED
+    plain_ar = rec("e", {"body": "يسعدنا أن نسمع منكم.", "is_closing": True})
+    assert run(crit, records=[plain_ar], profile=AR_PROFILE).status == FAILED
+    assert run(crit, records=[last_en], profile={"language": "tr"}).status == NOT_CHECKED
+    assert set(criteria.CLOSING_PHRASES) <= set(criteria.OPT_OUT_PHRASES)
 
 
 def test_every_criterion_in_the_library_is_tested():
