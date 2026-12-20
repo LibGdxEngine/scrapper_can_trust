@@ -1,0 +1,10 @@
+{
+  "_note": "Constructed in the shape langchain_tavily's TavilySearch returns (query, results with title, url, content). One result has no title and must be dropped.",
+  "query": "coffee shop in Cairo",
+  "results": [
+    {"title": "Café Nil", "url": "https://cafenil.example/", "content": "Café Nil, an independent café in downtown Cairo serving espresso since 2015.", "score": 0.91},
+    {"title": "مقهى القاهرة", "url": "https://www.facebook.com/cairocafe", "content": "مقهى القاهرة في الزمالك. قهوة وحلويات.", "score": 0.88},
+    {"title": "Nile Beans", "url": "https://www.facebook.com/nilebeans", "content": "Nile Beans roasts coffee in small batches for cafés.", "score": 0.85},
+    {"url": "https://example.com/untitled", "content": "A result without a title.", "score": 0.2}
+  ]
+}

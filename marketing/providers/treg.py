@@ -68,11 +68,21 @@ class TregError(Exception):
     code: treg's own error code (X-Treg-Error-Code) when treg itself refused.
     refused_by_treg: True when the response carried `X-Treg-Error: 1`; False
         for an error passed through from the upstream provider.
+    request_sent / cost_usd: what the goal guard needs to charge a failed
+        paid call (goals/guard.py `_settle`, the same attributes as
+        providers/image.py MediaProviderError). request_sent is False only
+        when the request certainly never left (an endpoint outside the
+        allowlist, a bad setting, no connection): nothing was charged.
+        cost_usd is the cost treg named for the failed call (its
+        `X-Treg-Cost-Micro` header, or 0.0 for `route_max_cost`, which treg
+        documents as not charged); None when unknown, and the caller then
+        charges its estimate. Unknown is never counted as $0.
     """
 
     def __init__(self, message: str, *, endpoint: str = "", status: int | None = None,
                  code: str | None = None, retry_after: float | None = None,
-                 refused_by_treg: bool = False, idempotency_key: str | None = None) -> None:
+                 refused_by_treg: bool = False, idempotency_key: str | None = None,
+                 request_sent: bool | None = None, cost_usd: float | None = None) -> None:
         super().__init__(message)
         self.message = message
         self.endpoint = endpoint
@@ -81,6 +91,8 @@ class TregError(Exception):
         self.retry_after = retry_after
         self.refused_by_treg = refused_by_treg
         self.idempotency_key = idempotency_key
+        self.request_sent = request_sent
+        self.cost_usd = cost_usd
 
 
 class TregConfigError(TregError):
@@ -306,6 +318,15 @@ def _retry_after(response: httpx.Response) -> float | None:
         return None  # absent, or an HTTP date: the caller waits by its own rule
 
 
+def _cost_header(response: httpx.Response) -> float | None:
+    """`X-Treg-Cost-Micro` in USD, or None when the header is missing or unusable."""
+    try:
+        micro = int(response.headers["X-Treg-Cost-Micro"])
+    except (KeyError, ValueError):
+        return None
+    return micro / 1_000_000 if micro >= 0 else None
+
+
 class TregClient:
     """A thin client over httpx. Pass `transport` (httpx.MockTransport) in tests."""
 
@@ -344,11 +365,12 @@ class TregClient:
         if endpoint not in ALLOWED_ENDPOINTS:
             allowed = ", ".join(sorted(ALLOWED_ENDPOINTS))
             raise TregEndpointNotAllowed(f"treg endpoint {endpoint!r} is not allowed; allowed: {allowed}.",
-                                         endpoint=endpoint)
+                                         endpoint=endpoint, request_sent=False)
         key = idempotency_key or uuid.uuid4().hex
         cap = self.max_cost_usd if max_cost_usd is None else max_cost_usd
         if not math.isfinite(cap) or cap <= 0:
-            raise TregConfigError(f"max_cost_usd must be above 0, not {cap!r}.", endpoint=endpoint)
+            raise TregConfigError(f"max_cost_usd must be above 0, not {cap!r}.", endpoint=endpoint,
+                                  request_sent=False)
         headers = {
             "X-Treg-Token": self.__token,
             "X-Treg-Route-Max-Cost": f"{cap:.6f}".rstrip("0").rstrip("."),
@@ -360,10 +382,13 @@ class TregClient:
         except httpx.TimeoutException:
             raise TregTimeout(f"treg {endpoint} timed out; it may have been charged. Repeat with "
                               f"idempotency key {key} to get the same result at no extra cost.",
-                              endpoint=endpoint, idempotency_key=key) from None
+                              endpoint=endpoint, idempotency_key=key, request_sent=True) from None
         except httpx.HTTPError as exc:
+            # A failed connection sent nothing; any other transport error may
+            # have happened after the request left, so its cost is unknown.
+            sent = False if isinstance(exc, httpx.ConnectError) else None
             raise TregError(f"treg {endpoint} could not be reached: {self._scrub(type(exc).__name__)}",
-                            endpoint=endpoint, idempotency_key=key) from None
+                            endpoint=endpoint, idempotency_key=key, request_sent=sent) from None
         if response.status_code >= 400:
             raise self._error(endpoint, response, key)
         return self._result(endpoint, response, key)
@@ -397,15 +422,20 @@ class TregClient:
             cls = TregProviderError
         who = "treg refused" if refused else "the provider behind treg failed"
         text = f"{who} {endpoint} (HTTP {response.status_code}{', ' + code if code else ''}): {message}"
+        cost = _cost_header(response)
+        if cost is None and code == "route_max_cost":
+            cost = 0.0  # treg documents a refused dearer route as not charged
         return cls(self._scrub(text), endpoint=endpoint, status=response.status_code, code=code,
-                   retry_after=_retry_after(response), refused_by_treg=refused, idempotency_key=key)
+                   retry_after=_retry_after(response), refused_by_treg=refused, idempotency_key=key,
+                   request_sent=True, cost_usd=cost)
 
     def _result(self, endpoint: str, response: httpx.Response, key: str) -> TregResult:
         try:
             body = response.json()
         except ValueError:
             raise TregProviderError(f"treg {endpoint} returned a body that is not JSON.", endpoint=endpoint,
-                                    status=response.status_code, idempotency_key=key) from None
+                                    status=response.status_code, idempotency_key=key, request_sent=True,
+                                    cost_usd=_cost_header(response)) from None
         body = body if isinstance(body, Mapping) else {"output": body}
         found_meta = body.get("_treg")
         meta: Mapping[str, Any] = found_meta if isinstance(found_meta, Mapping) else {}

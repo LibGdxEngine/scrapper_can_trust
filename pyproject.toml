@@ -52,6 +52,7 @@ files = [
     "marketing/core/text.py",
     "marketing/core/profile.py",
     "marketing/tools/metering.py",
+    "marketing/tools/leads.py",
 ]
 follow_imports = "silent"
 ignore_missing_imports = true
