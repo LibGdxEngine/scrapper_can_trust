@@ -14,15 +14,15 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 - **M3 Business Profile** (2026-12-20). `marketing/core/profile.py`, three intake questions, store + `brand.md` from the same answers. 45 tests. Commit 0783b49.
 - **M4 Goal registry** (2026-12-20). `marketing/goals/spec.py`, `registry.py`, `criteria.py` (27 criteria), `channels.py`, `marketing/core/text.py`, tool effects. 115 tests. Commit b0590e2.
 
+- **M5 Goal runner** (2026-12-20). `marketing/goals/runner.py`, `ledger.py`, `guard.py`, `agents.py`, `items.py`, `gate.py`, `export.py`, `marketing/tools/metering.py`. 90 tests, 20 mutation checks. Commit cbba8f3. Independent review pending.
 - **Independent review of M0 to M4** (2026-12-20). All five approved. M3 and M4 were first rejected and fixed (commits 456ce7e, 749fc39, eca8122); M2's cost findings were fixed in 23e132b. Details in DECISIONS.md, "Review fixes after M1 to M4".
 
 ## In progress
 
-- **M5 Goal runner** (then M6 on the same code).
+- **M6 Approval gate and outbox** (the deliver phase, senders in dry-run only).
 
 ## Next
 
-- M6 Approval gate and outbox
 - M7 Terminal surface
 - M8 Goal 1: find leads
 - M9 Web surface
@@ -36,6 +36,7 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 ## Checks last run
 
 - Baseline on `main` (2026-12-20): `pytest tests -q` 334 passed.
+- After M5 (commit cbba8f3): `pytest tests -q` 930 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 23 source files"; `omc ralph verify` exit 0.
 - After M1 to M4 (commit d3fe45a): `pytest tests -q` 639 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 15 source files"; `omc ralph verify` exit 0.
 - After M0: `pytest tests -q` 345 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 2 source files"; `omc ralph verify` clean against the baseline.
 

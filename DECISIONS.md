@@ -94,6 +94,24 @@ Each of M1 to M4 was reviewed by an independent reviewer against its acceptance 
 - **The spec hash includes each function's source text**, so a changed key rule or predicate marks an unfinished run stale. It does not include the functions or tables a function reads (for example the channel limits).
 - **Unknown provider cost is never zero** (M2, commit 23e132b). An error raised after a request left carries the reported cost, or `None` with `request_sent=True`; the caller settles the reservation with the estimate. A treg answer without a cost header is counted at the endpoint's estimate with `cost_reported=False`; a replayed call stays free, as treg documents. A redirect or an empty body on a video poll or download is an error.
 
+## M5 Goal runner (2026-12-20)
+
+- **The selection is fixed when the run starts** and stored as a step row (`kind="selection"`), not a new column. A predicate such as "leads without a message" would otherwise select differently in the middle of a run.
+- **An empty selection runs and ends by the criteria**, with no model call.
+- **A run left `running` can be continued** once `execute` holds the lock: the process that ran it is gone. A `failed` run can be continued too, unless another unfinished run of the same goal exists.
+- **Conversation memory:** a clean pause (a park) keeps the agent's thread in the same runner object. An error, a new runner object or a new process starts a new thread from a continuation message built from the store. There is no checkpoint database.
+- **Outcome order:** a ledger failure or an error beats `done`; `done` beats a pending park or the step limit when every criterion passes.
+- **Budget:** a run starts with the smaller of the goal's budget and `MARKETING_GOAL_MAX_BUDGET_USD` (default 10). The cap is read at call time. An approval raises the budget by the goal's step, never past the cap; a run already at the cap ends `not_done` / `budget_cap` without asking. A cap that is not a positive number is an error naming the variable.
+- **Estimate for a model call:** characters of system prompt, tool schemas and messages divided by 2 as input tokens, plus `max_tokens` as output tokens, at the price of the role's model. It is reserved before the call and given back after it; the tracker records the real cost.
+- **A paid tool that raises answers the agent with the error** instead of ending the run. Its cost is, in order: what the provider reported, the tool's own rule, zero only when the error says nothing was sent, otherwise the reserved estimate.
+- **Save tool:** a client-scope key stored by an earlier run is refused as a duplicate; a deleted record is not brought back.
+- **Map records:** a record is settled when its saved records are complete and no failed criterion names it; it is retried at most twice in a segment and again on a later continuation.
+- **Export files** are written after every segment that ran the executor; the CSV starts with a UTF-8 byte-order mark and cells that a spreadsheet would run as formulas are made text.
+- **Step rows** are also written for approvals, criteria results, the selection, stops and free tool calls, all with `counted = 0`.
+- **`Store.update_run_if`** (compare-and-set on status) was added so a stop is never overwritten by a segment's ending.
+- **`Toolbox` gained a cost rule per `spend` tool** (`COSTS`, `cost_of`) and per-instance extra tools (`extra=`), the seam the tests use for toy tools. A `spend` tool without a cost rule refuses to build.
+- **Known limits:** the cost of a model call in flight when the process dies is not recorded; a stop written by another process reaches a running segment within half a second; deepagents itself still writes `conversation_history/` in the client folder when it summarizes (the model's own file tools are denied).
+
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
 ### treg.to
