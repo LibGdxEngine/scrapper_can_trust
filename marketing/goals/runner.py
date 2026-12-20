@@ -24,13 +24,19 @@ One executing segment (`execute`; `resume` is the same call):
    times; `map` invokes one agent per selected record on a fresh thread;
 5. assemble the output from the stored records, check the done criteria,
    write the export files;
-6. end in exactly one status: `done`, `not_done` (with a reason),
-   `waiting_approval` (a budget stop: one new approval row), `failed` (with
-   the error) or `stopped`.
+6. deliver, for a goal with a `Deliver` point whose condition holds: instead
+   of ending `done` or `not_done`, ask the owner about the complete records,
+   one approval per channel, and park (goals/gate.py, goals/outbox.py);
+7. end in exactly one status: `done`, `not_done` (with a reason),
+   `waiting_approval` (a budget stop or delivery: new approval rows),
+   `failed` (with the error) or `stopped`.
 
-Later milestones add a phase between 5 and 6 (M6: deliver, behind `send` /
-`publish` approvals); the approvals table, `answer(..., items=...)` and the
-`_conclude` step are shaped for it.
+Once a run has asked for a delivery its work is over: a later segment runs no
+executor and makes no model call. It calls the senders for the answered
+approvals, sets the parents' status, assembles output and report again, and
+ends the run `done` or `not_done` as the criteria say; what was approved or
+refused never changes that. `redeliver` asks again, as new approval rows, for
+what a finished run has not delivered.
 
 What "resumable" means here: continuing is always the same operation. The
 runner rebuilds what the agent needs to know from the store (records that
@@ -73,6 +79,7 @@ from marketing.core.store import (
     UNFINISHED_STATUSES,
     Approval,
     Item,
+    OutboxRow,
     Run,
     Step,
     Store,
@@ -80,6 +87,7 @@ from marketing.core.store import (
 )
 from marketing.core.workspace import Workspace
 from marketing.goals import export, gate
+from marketing.goals import outbox as outbox_module
 from marketing.goals.agents import build_goal_agent
 from marketing.goals.criteria import FAILED, CriterionResult
 from marketing.goals.items import (
@@ -137,14 +145,19 @@ class _Live:
 
 
 @dataclass
-class _Segment:
-    """One executing segment, after the checks that can end it early."""
+class _Scope:
+    """What the criteria, the output and a delivery need of a run: no agent, no ledger."""
     run: Run
     spec: GoalSpec
     root: Path
     profile: BusinessProfile
     inputs: BaseModel
     selection: Selection
+
+
+@dataclass
+class _Segment(_Scope):
+    """One executing segment, after the checks that can end it early."""
     live: _Live
     tracker: GoalTracker
     writer: StepWriter
@@ -166,6 +179,33 @@ def _was_refused(exc: BaseException) -> bool:
     return False
 
 
+def _failing(results: Sequence[CriterionResult]) -> dict[str, str]:
+    """Record key -> the first done criterion it fails (such a record is not offered for delivery)."""
+    out: dict[str, str] = {}
+    for result in results:
+        if result.status == FAILED:
+            for key in result.failing_keys:
+                out.setdefault(key, result.display)
+    return out
+
+
+def _input_problems(exc: ValidationError) -> str:
+    """A pydantic error as one line for the owner: field and message, no input values, no URLs."""
+    return "; ".join(
+        f"{'.'.join(str(part) for part in error['loc']) or 'inputs'}: {error['msg']}"
+        for error in exc.errors(include_url=False, include_input=False)[:8])
+
+
+def _preflight(spec: GoalSpec) -> str:
+    """The problem the goal's preflight reports, or "". A preflight that raises is a problem too."""
+    if spec.preflight is None:
+        return ""
+    try:
+        return short(str(spec.preflight() or "").strip(), 500)
+    except Exception as exc:
+        return short(f"{spec.title} could not check its configuration: {type(exc).__name__}: {exc}", 500)
+
+
 def _roles(spec: GoalSpec) -> tuple[str, ...]:
     return tuple(dict.fromkeys([spec.model_role, *(sub.model_role for sub in spec.subagents)]))
 
@@ -181,7 +221,14 @@ class GoalRunner:
         configured spec (`resolve_role` + `require_price`), also with a
         factory, so a run cannot be given a model it has no price for.
     tool_wrapper: applied to the paid / network tools (a disk cache in case runs).
-    image_provider: handed to tools through `Toolbox.services["image_provider"]`.
+    services: what the goals' tools need from outside, by name, merged into
+        each run's `Toolbox.services` (e.g. {"treg_client": a TregClient}).
+        This is how a test hands a tool a client on a mock transport, and
+        how a surface hands it a configured one, without patching a module.
+        The runner's own entries (`store`, `client`, `goal`, `run_id`,
+        `run_dir`) cannot be replaced.
+    image_provider: the same as services={"image_provider": ...}; kept as a
+        keyword because the earlier callers use it, and it wins if both are given.
     extra_tools: tools added to each run's Toolbox, name -> ToolDef
         (tools/metering.py). The registry must know their effects.
     """
@@ -191,13 +238,16 @@ class GoalRunner:
                  model_factory: Callable[[str, str], Any] | None = None,
                  tool_wrapper: Callable[[Any], Any] | None = None,
                  image_provider: Any = None,
-                 extra_tools: Mapping[str, ToolDef] | None = None) -> None:
+                 extra_tools: Mapping[str, ToolDef] | None = None,
+                 services: Mapping[str, Any] | None = None) -> None:
         self.store = store
         self._registry = registry
         self._clients_dir = Path(clients_dir) if clients_dir is not None else None
         self._model_factory = model_factory or goal_model
         self._tool_wrapper = tool_wrapper
-        self._image_provider = image_provider
+        self._services: dict[str, Any] = {"image_provider": None, **dict(services or {})}
+        if image_provider is not None:
+            self._services["image_provider"] = image_provider
         self._extra_tools = dict(extra_tools or {})
         self._live: dict[int, _Live] = {}
 
@@ -267,6 +317,20 @@ class GoalRunner:
         run = self._require(run_id, client)
         return export.export_paths(self._workspace(run.client).root, run.goal, run.id)
 
+    def outbox(self, run_id: int, *, client: str | None = None) -> list[OutboxRow]:
+        """The run's outbox rows, oldest first: what the owner approved. Every row is a dry run."""
+        self._require(run_id, client)
+        return self.store.list_outbox(run_id=run_id)
+
+    def dry_run_files(self, run_id: int, *, client: str | None = None) -> list[Path]:
+        """The dry-run export of each approved delivery approval of the run that has been settled."""
+        run = self._require(run_id, client)
+        root = self._workspace(run.client).root
+        paths = [outbox_module.dry_run_path(root, run.goal, run.id, approval.id)
+                 for approval in self.store.list_approvals(run_id)
+                 if approval.kind in outbox_module.DELIVERY_KINDS and approval.status == "approved"]
+        return [path for path in paths if path.is_file()]
+
     # ---- start ---------------------------------------------------------------------
 
     def start(self, client: str, goal_key: str, inputs: Mapping[str, Any]) -> Run:
@@ -275,7 +339,9 @@ class GoalRunner:
         Raises StartRefused (a message for the owner) for: an unknown goal, a
         goal that is not implemented yet, inputs the goal's form refuses, an
         incomplete business profile (the missing fields are named), a model
-        role without a price, an upstream selection that cannot be resolved.
+        role without a price, a problem the goal's `preflight` reports
+        (configuration it needs), an upstream selection that cannot be
+        resolved. No run row is created for any of them.
         Raises UnfinishedRunExists when the client already has an unfinished
         run of this goal (the database holds that rule).
         """
@@ -288,14 +354,14 @@ class GoalRunner:
         try:
             validated = spec.inputs.model_validate(dict(inputs))
         except ValidationError as exc:
-            problems = "; ".join(
-                f"{'.'.join(str(part) for part in error['loc']) or 'inputs'}: {error['msg']}"
-                for error in exc.errors(include_url=False, include_input=False)[:8])
-            raise StartRefused(f"The inputs for {spec.title} are not valid: {problems}") from None
+            raise StartRefused(f"The inputs for {spec.title} are not valid: {_input_problems(exc)}") from None
         check = profile_for_client(self.store, workspace)
         if check.missing:
             raise StartRefused(check.message)
         self._prices(spec)
+        problem = _preflight(spec)
+        if problem:
+            raise StartRefused(problem)
         upstream = self._spec(spec.requires) if spec.requires else None
         selection, _ = resolve_selection(self.store, spec, upstream, client, validated)
         run = self.store.create_run(
@@ -352,10 +418,102 @@ class GoalRunner:
         budget once by the goal's `budget_step_usd` (never above
         MARKETING_GOAL_MAX_BUDGET_USD). A refused budget stop or before_run
         point ends the run `not_done` (reason `budget` / `point_refused`)
-        with its records kept. Raises gate.ApprovalError when the approval is
-        not this client's or can no longer be answered.
+        with its records kept.
+
+        A delivery approval (`kind` "send" or "publish"): "approve" approves
+        every item of the batch, or with `items` exactly those item keys;
+        any other reply refuses the batch. Nothing is written to the outbox
+        here: `resume` does that, once every approval of the run is answered.
+
+        Raises gate.ApprovalError when the approval is not this client's, can
+        no longer be answered, or `items` names a key that is not in the
+        batch (then nothing is recorded). The first answer stands.
         """
         return gate.apply_answer(self.store, approval_id, reply, client=client, items=items)
+
+    def redeliver(self, run_id: int, *, client: str) -> Run:
+        """Ask again for what a run has not delivered; returns the run, parked (`waiting_approval`).
+
+        For a `done` or `not_done` run of a goal with a `Deliver` point, and
+        for a run parked in delivery whose approvals are all answered (those
+        are settled first, exactly as `resume` would). Every complete record
+        of the run without an outbox row is asked about again, in NEW
+        approval rows, one per channel: items refused before, items changed
+        since they were approved, and all of them when the run never asked
+        (the goal's `Deliver.condition` was off; an explicit request by the
+        owner replaces it, and is still behind an approval). Answer with
+        `answer`, then `resume`. Nothing is run and no model is called.
+
+        What parking a finished run means:
+        - the run is unfinished again. It holds the client's one unfinished
+          run of the goal: with another run of the goal unfinished, this is
+          refused; while it waits, a new run of the goal cannot start and a
+          downstream goal cannot select from it;
+        - after the answers, `resume` delivers and ends the run with the
+          status its criteria give now (`done` stays `done` unless a record
+          was changed meanwhile; `not_done` keeps its reason);
+        - `stop` ends it `stopped` like any run. To leave a redelivery round
+          without that, refuse the approvals and resume.
+
+        Raises gate.DeliveryRefused, with a message for the owner, when there
+        is nothing to redeliver (no row is written), the goal delivers
+        nothing, its definition changed, the run is waiting for answers or
+        is not finished, or another run of the goal is unfinished.
+        LookupError for another client's run; workspace.RunLocked while a
+        segment of the goal is running.
+        """
+        run = self._require(run_id, client)
+        spec = self._spec(run.goal)
+        workspace = self._workspace(run.client)
+        with workspace.run_lock(f"goal-{run.goal}"):
+            run = self._require(run_id, client)
+            if spec is None or spec_hash(spec) != run.spec_hash:
+                raise gate.DeliveryRefused(f"The definition of goal {run.goal!r} changed since run {run_id} "
+                                           "started; start a new run.")
+            if spec.deliver is None:
+                raise gate.DeliveryRefused(f"{spec.title} has nothing to send or publish.")
+            pending = self.store.pending_approvals(run_id)
+            if run.status in ("done", "not_done"):
+                reason = run.reason
+                for approval in pending:
+                    # A question the run ended without (another point of the
+                    # same run was refused). Left pending it would become
+                    # answerable again and hold the run after this round.
+                    self.store.decide(approval.id, False, "closed: the run ended before it was answered",
+                                      None)
+            elif run.status == "waiting_approval" and pending:
+                ids = ", ".join(str(approval.id) for approval in pending)
+                raise gate.DeliveryRefused(f"Run {run_id} is waiting for an answer already (approval {ids}).")
+            elif run.status == "waiting_approval" and gate.delivery_started(self.store, run_id):
+                reason = gate.settle_delivery(self.store, spec, run, workspace.root)
+            else:
+                raise gate.DeliveryRefused(
+                    f"Run {run_id} is {run.status}; only a finished run can be delivered again.")
+            check = profile_for_client(self.store, workspace)
+            if check.missing:
+                raise gate.DeliveryRefused(check.message)
+            try:
+                inputs = spec.inputs.model_validate(run.inputs)
+            except ValidationError as exc:
+                raise gate.DeliveryRefused(f"The inputs of run {run_id} are no longer valid for "
+                                           f"{spec.title}: {_input_problems(exc)}") from None
+            scope = _Scope(run=run, spec=spec, root=workspace.root, profile=check.profile, inputs=inputs,
+                           selection=self._selection(run, spec, inputs))
+            try:
+                asked, skipped = gate.ask_delivery(
+                    self.store, spec, run, workspace.root, statuses=(run.status,), run_reason=reason,
+                    again=True, failing=_failing(self._check(scope, False)))
+            except UnfinishedRunExists as exc:
+                raise gate.DeliveryRefused(
+                    f"Run {run_id} cannot be opened again: {exc}. Finish or stop that run first.") from exc
+            if not asked:
+                now = self._require(run_id)
+                if now.status != run.status:
+                    raise gate.DeliveryRefused(f"Run {run_id} is {now.status}.")
+                left = "; ".join(f"{len(keys)} {why}" for why, keys in skipped.items())
+                raise gate.DeliveryRefused(f"Run {run_id} has nothing to redeliver" + (f" ({left})." if left
+                                                                                      else "."))
+            return self._require(run_id)
 
     def stop(self, run_id: int, *, client: str) -> Run:
         """Stop a run that is still open; its records are kept. A closed run is returned unchanged.
@@ -395,9 +553,11 @@ class GoalRunner:
         `waiting_approval` with every approval answered. A run still waiting
         for an answer is returned unchanged. Ends in `done`, `not_done`,
         `waiting_approval`, `failed`, `stopped` or `stale`, and does not raise
-        for any of them. Raises RunStateError for a finished run, LookupError
-        for an unknown one, workspace.RunLocked when another segment of this
-        goal is running for the client.
+        for any of them: a missing profile, a model without a price, a
+        problem the goal's `preflight` reports and stored inputs that no
+        longer validate all end the run `failed` with the message as `error`.
+        Raises RunStateError for a finished run, LookupError for an unknown one,
+        workspace.RunLocked when another segment of this goal is running for the client.
         """
         run = self._require(run_id)
         spec = self._spec(run.goal)
@@ -478,11 +638,29 @@ class GoalRunner:
         if check.missing:
             return self._end(run_id, "failed", error=check.message)
         try:
+            inputs = spec.inputs.model_validate(run.inputs)
+        except ValidationError as exc:
+            # The inputs were valid when the run started; what they are
+            # checked against (a setting a validator reads) changed since.
+            # A goal-level outcome like any other: a failed run, not a raise.
+            return self._end(run_id, "failed", error=short(
+                f"The inputs of this run are no longer valid for {spec.title}: {_input_problems(exc)}", 500))
+        selection = self._selection(run, spec, inputs)
+        if gate.delivery_started(self.store, run_id):
+            # Every delivery approval is answered (a pending one returned
+            # above). The run's work was over when it asked: no executor,
+            # no model, no price needed.
+            return self._deliver(_Scope(run=run, spec=spec, root=workspace.root, profile=check.profile,
+                                        inputs=inputs, selection=selection))
+        try:
             prices = self._prices(spec)
         except StartRefused as exc:
             return self._end(run_id, "failed", error=str(exc))
-        inputs = spec.inputs.model_validate(run.inputs)
-        selection = self._selection(run, spec, inputs)
+        # The configuration may have changed since the start: checked again
+        # before anything is asked, built or spent.
+        problem = _preflight(spec)
+        if problem:
+            return self._end(run_id, "failed", error=problem)
         upstream = self._spec(spec.requires) if spec.requires else None
         selected = [record_of(item) for item in selected_items(self.store, upstream, run.client, selection)]
         if not gate.ask_points(self.store, spec, run, inputs, selected, check.profile):
@@ -516,8 +694,9 @@ class GoalRunner:
         root.mkdir(parents=True, exist_ok=True)
         ledger = RunLedger(run.id)
         toolbox = Toolbox(root, wrap=self._tool_wrapper, extra=self._extra_tools, services={
+            **self._services,
             "store": self.store, "client": run.client, "goal": spec.key, "run_id": run.id,
-            "run_dir": export.run_dir(root, spec.key, run.id), "image_provider": self._image_provider})
+            "run_dir": export.run_dir(root, spec.key, run.id)})
         save_context = SaveContext()
         save_tool = make_save_tool(spec, self.store, run, save_context, root)
         models = {role: self._model_factory(role, spec.key) for role in _roles(spec)}
@@ -624,17 +803,17 @@ class GoalRunner:
 
     # ---- what the executors read from the store ---------------------------------------
 
-    def _selected(self, segment: _Segment) -> list[Item]:
+    def _selected(self, segment: _Scope) -> list[Item]:
         upstream = self._spec(segment.spec.requires) if segment.spec.requires else None
         return selected_items(self.store, upstream, segment.run.client, segment.selection)
 
-    def _context(self, segment: _Segment) -> Any:
+    def _context(self, segment: _Scope) -> Any:
         return check_context(self.store, segment.spec, segment.run, inputs=segment.inputs,
                              profile=segment.profile,
                              selected=[record_of(item) for item in self._selected(segment)],
                              root=segment.root)
 
-    def _check(self, segment: _Segment, record: bool) -> list[CriterionResult]:
+    def _check(self, segment: _Scope, record: bool) -> list[CriterionResult]:
         """The done criteria on the stored records; with `record`, each result becomes a step row."""
         results = evaluate(segment.spec, self._context(segment))
         if record:
@@ -644,7 +823,7 @@ class GoalRunner:
     def _record_criteria(self, run_id: int, results: Sequence[CriterionResult]) -> None:
         for result in results:
             summary = f"{result.status}: {result.detail}" if result.detail else result.status
-            self.store.add_step(run_id, RUNNER, "criterion", result.name, short(summary),
+            self.store.add_step(run_id, RUNNER, "criterion", result.display, short(summary),
                                 args={"failing_keys": list(result.failing_keys)[:50]}, counted=False)
 
     def _has_worked(self, run_id: int) -> bool:
@@ -678,7 +857,7 @@ class GoalRunner:
         keys = {parent.item_key, *(item.item_key for item in own)}
         for result in evaluate(spec, self._context(segment)):
             if result.status == FAILED and keys & set(result.failing_keys):
-                problems.append(f"the check {result.name} fails for this record ({result.detail})")
+                problems.append(f"the check {result.display} fails for this record ({result.detail})")
         return problems
 
     # ---- messages to the agents ------------------------------------------------------
@@ -710,7 +889,7 @@ class GoalRunner:
         more = f" (and {len(keys) - LISTED_KEYS} more)" if len(keys) > LISTED_KEYS else ""
         parts += [f"Records saved so far: {len(keys)}{more}. Do not save these again:",
                   fenced("saved_keys", keys[:LISTED_KEYS])]
-        missing = [f"- {result.name}: {result.status.replace('_', ' ')}"
+        missing = [f"- {result.display}: {result.status.replace('_', ' ')}"
                    + (f" ({result.detail})" if result.detail else "") for result in unmet(results)]
         if missing:
             parts += ["Checks that do not pass yet. The run is done only when all of them pass:",
@@ -747,9 +926,9 @@ class GoalRunner:
 
     # ---- the end of a segment ----------------------------------------------------------
 
-    def _conclude(self, segment: _Segment, error: str) -> Run:
-        """Steps 5 and 6: output and report from the store, export files, one final status."""
-        spec, ledger, run_id = segment.spec, segment.live.ledger, segment.run.id
+    def _summarize(self, segment: _Scope) -> list[CriterionResult]:
+        """Step 5: criteria, output and report from the store, export files. Returns every result."""
+        spec, run_id = segment.spec, segment.run.id
         results = self._check(segment, True)
         run = self._require(run_id)
         items = run_items(self.store, spec, run)
@@ -757,7 +936,7 @@ class GoalRunner:
         missing = unmet(results)
         report = {
             "criteria": output["criteria"],
-            "unmet": [f"{result.name}: {result.detail}" if result.detail else result.name
+            "unmet": [f"{result.display}: {result.detail}" if result.detail else result.display
                       for result in missing],
             "records": len(items),
             "selected": len(segment.selection.keys),
@@ -767,6 +946,45 @@ class GoalRunner:
         }
         self.store.update_run(run_id, output=output, report=report)
         export.write_exports(segment.root, spec, output)
+        return results
+
+    def _finish(self, segment: _Scope, results: Sequence[CriterionResult], status: str,
+                reason: str = "") -> Run:
+        """End a run whose work is over (`done` / `not_done`), through the deliver phase if the goal has one.
+
+        With something to deliver the run parks instead, one approval per
+        channel, and gets its final status in `_deliver` after the answers.
+        `reason` travels in the approvals, because a waiting run has none.
+        """
+        point, run_id = segment.spec.deliver, segment.run.id
+        if point is not None and (point.condition is None or point.condition(segment.inputs)):
+            asked, _ = gate.ask_delivery(self.store, segment.spec, segment.run, segment.root,
+                                         statuses=("running",), run_reason=reason, failing=_failing(results))
+            if asked:
+                return self._require(run_id)
+        return self._end(run_id, status, reason=reason)
+
+    def _deliver(self, segment: _Scope) -> Run:
+        """The deliver phase after the answers: senders, parents' status, then the status the criteria give.
+
+        Runs under the run lock like any segment and writes only uncounted
+        step rows. A run stopped while it waited never gets here (`stopped`
+        cannot be executed), and one stopped during this call keeps
+        `stopped`: the sender refuses a run that is not running or waiting.
+        """
+        run_id = segment.run.id
+        self._live.pop(run_id, None)  # the agent and its conversation are not needed again
+        reason = gate.settle_delivery(self.store, segment.spec, segment.run, segment.root)
+        if unmet(self._summarize(segment)):
+            return self._end(run_id, "not_done", reason=reason or REASON_CRITERIA)
+        return self._end(run_id, "done")
+
+    def _conclude(self, segment: _Segment, error: str) -> Run:
+        """Steps 5 to 7: output and report, then one final status (through delivery for done / not_done)."""
+        spec, ledger, run_id = segment.spec, segment.live.ledger, segment.run.id
+        results = self._summarize(segment)
+        missing = unmet(results)
+        run = self._require(run_id)
 
         if ledger.failure:
             # Fail closed: a call without a price, or a step row that could
@@ -776,15 +994,16 @@ class GoalRunner:
         if error:
             return self._end(run_id, "failed", error=error)
         if not missing:
-            return self._end(run_id, "done")
+            return self._finish(segment, results, "done")
         if ledger.stop_requested:
             return self._require(run_id)  # `stop` wrote the status
         if ledger.park_requested:
             if gate.ask_budget(self.store, spec, run) is None:
-                return self._end(run_id, "not_done", reason=gate.REASON_BUDGET_CAP)
+                # At the cap (or stopped meanwhile, and then nothing below changes the run).
+                return self._finish(segment, results, "not_done", gate.REASON_BUDGET_CAP)
             return self._end(run_id, "waiting_approval")
         if ledger.step_limit:
-            return self._end(run_id, "not_done", reason=REASON_STEP_LIMIT)
+            return self._finish(segment, results, "not_done", REASON_STEP_LIMIT)
         if segment.tracker.web_failure_streak >= MAX_WEB_FAILURES_IN_A_ROW:
-            return self._end(run_id, "not_done", reason=REASON_OUTAGE)
-        return self._end(run_id, "not_done", reason=REASON_CRITERIA)
+            return self._finish(segment, results, "not_done", REASON_OUTAGE)
+        return self._finish(segment, results, "not_done", REASON_CRITERIA)

@@ -54,7 +54,12 @@ def export_paths(client_root: Path, goal: str, run_id: int) -> dict[str, Path]:
 
 def build_output(spec: GoalSpec, run: Run, items: Sequence[Item], results: Sequence[CriterionResult], *,
                  selected_keys: Sequence[str]) -> dict[str, Any]:
-    """The run's output: its records as stored, and the criteria results. No model text."""
+    """The run's output: its records as stored, and the criteria results. No model text.
+
+    The records are listed by the item's `order_by` fields (see `ordered`);
+    the Markdown and CSV files are written from this, so all three agree.
+    """
+    items = ordered(spec, items)
     return {
         "goal": spec.key,
         "run_id": run.id,
@@ -67,8 +72,41 @@ def build_output(spec: GoalSpec, run: Run, items: Sequence[Item], results: Seque
     }
 
 
+def _sort_value(value: Any) -> tuple[int, Any]:
+    """One field's value as something every other value can be compared with.
+
+    A record without the value sorts after those that have it. Numbers
+    compare as numbers and text as text (an ISO date sorts by date); the
+    two never meet in one comparison, nor does anything else, which is
+    compared by its JSON text.
+    """
+    if value is None or value == "" or value == [] or value == {}:
+        return (3, "")
+    if isinstance(value, (int, float)):  # bool included: false before true
+        return (0, float(value))
+    if isinstance(value, str):
+        return (1, value)
+    return (2, json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
+
+
+def ordered(spec: GoalSpec, items: Sequence[Item]) -> list[Item]:
+    """`items` by the spec's `ItemSpec.order_by` fields; without one, as given (the save order).
+
+    The sort is stable, so records equal in every field keep their save
+    order. Save order alone is not an order a reader can use: an agent that
+    saves several records in one reply has them written in parallel, and a
+    content calendar came out with its dates mixed.
+    """
+    fields = spec.item.order_by
+    if not fields:
+        return list(items)
+    return sorted(items, key=lambda item: tuple(_sort_value(item.data.get(name)) for name in fields))
+
+
 def criterion_dict(result: CriterionResult) -> dict[str, Any]:
-    return {"name": result.name, "status": result.status, "detail": result.detail,
+    # `name` is the stable key (the class); `display` is what a reader is
+    # shown, which tells two labelled criteria of one class apart.
+    return {"name": result.name, "display": result.display, "status": result.status, "detail": result.detail,
             "failing_keys": list(result.failing_keys)}
 
 
@@ -117,7 +155,8 @@ def markdown(spec: GoalSpec, output: Mapping[str, Any]) -> str:
              f"{met} of {len(criteria)} done criteria met.", "", "## Done criteria", ""]
     for criterion in criteria:
         detail = f": {criterion['detail']}" if criterion["detail"] else ""
-        lines.append(f"- {criterion['name']}: {criterion['status'].replace('_', ' ')}{detail}")
+        shown = criterion.get("display") or criterion["name"]
+        lines.append(f"- {shown}: {criterion['status'].replace('_', ' ')}{detail}")
     lines += ["", "## Records", ""]
     if not records:
         lines.append("No records were saved.")

@@ -9,6 +9,15 @@ marketing/goals/definitions/):
   one `toy_card` per lead, with an artifact file written by the toy tool
   `toy_artifact` (effect `local`).
 
+Two more that deliver, for the approval gate and outbox tests (the tests
+that use them build their World with them):
+
+- `toy_notes` (map over `toy_lead`): one `toy_note` per lead on the channel
+  `email` or `whatsapp`, with a `send` Deliver point that is on only with
+  the input `deliver`, and sets the lead to `approved_dry_run`.
+- `toy_posts` (agentic): `toy_post` records with a `publish` Deliver point,
+  no condition and no parent.
+
 The fake models report a provider and a model name the price table knows
 (anthropic / claude-haiku-5-5: $0.10 per million input tokens, $0.50 output)
 and carry usage_metadata, so every cost in a test is a real number computed
@@ -39,7 +48,7 @@ from marketing.core.workspace import Workspace
 from marketing.goals.criteria import ExactPerParent, FileExists, MinItems, NoDuplicateKeys, inputs
 from marketing.goals.registry import GoalRegistry, toolbox_effects
 from marketing.goals.runner import GoalRunner
-from marketing.goals.spec import BeforeRun, GoalSpec, ItemSpec, Select, Subagent
+from marketing.goals.spec import BeforeRun, Deliver, GoalSpec, ItemSpec, Select, Subagent
 from marketing.tools.metering import ToolCost, ToolDef, report_cost
 
 CLIENT = "acme"
@@ -265,6 +274,7 @@ class ToyTools:
         self.samples: list[tuple[float, float]] = []  # (goal_runs.cost_usd, SUM(steps)) seen mid-run
         self.on_artifact: Callable[[], None] | None = None
         self.inner_model: Any = None  # the model toy_inner calls, outside any agent's guard
+        self.services_seen: dict[str, Any] = {}  # the Toolbox services toy_places was built with
 
     def defs(self) -> dict[str, ToolDef]:
         return {
@@ -274,7 +284,18 @@ class ToyTools:
             "toy_big": ToolDef(build=_big, effect="read"),
             "toy_inner": ToolDef(build=self._inner, effect="read"),
             "toy_inner_async": ToolDef(build=self._inner_async, effect="read"),
+            "toy_places": ToolDef(build=self._places, effect="read"),
         }
+
+    def _places(self, toolbox: Any) -> Any:
+        self.services_seen = dict(toolbox.services)
+
+        def toy_places(q: str) -> str:
+            """Find businesses through the client the runner was given (services["treg_client"])."""
+            places = toolbox.services["treg_client"].find_places(q)
+            return ", ".join(place.name or "?" for place in places)
+
+        return StructuredTool.from_function(func=toy_places, name="toy_places")
 
     def _inner(self, toolbox: Any) -> Any:
         def toy_inner(text: str) -> str:
@@ -456,6 +477,143 @@ def lead_calls(*companies: str, tokens: int | None = None) -> list[AIMessage]:
 # ---- a world to run in ---------------------------------------------------------------
 
 
+# ---- toy goals that deliver ---------------------------------------------------------------
+
+
+class NoteInputs(BaseModel):
+    deliver: bool = Field(False, title="Send the notes after approval")
+
+
+class ToyNote(BaseModel):
+    lead: str
+    channel: str = ""
+    text: str = ""
+    memo: str = ""  # an internal remark: stored, never delivered, so not part of what is approved
+
+
+def toy_note_key(data: Any) -> str:
+    return f"{data['lead']}/note"
+
+
+def note_payload(record: Any) -> dict[str, Any]:
+    return {"to": record.data["lead"], "text": record.data["text"]}
+
+
+def note_dedupe(record: Any) -> str:
+    return f"{record.data['channel']}:{record.data['lead']}:first-contact"
+
+
+def wants_delivery(run_inputs: Any) -> bool:
+    return bool(run_inputs.deliver)
+
+
+def notes_spec(**changes: Any) -> GoalSpec:
+    base: dict[str, Any] = dict(
+        key="toy_notes",
+        title="Toy notes",
+        description="Write one note per lead and send it after approval.",
+        inputs=NoteInputs,
+        executor="map",
+        item=ItemSpec(kind="toy_note", model=ToyNote, key=toy_note_key, scope="run",
+                      complete_fields=("channel", "text"), parent_field="lead"),
+        done=(ExactPerParent(n=1),),
+        max_steps=40,
+        budget_usd=1.0,
+        budget_step_usd=0.5,
+        requires="toy_leads",
+        select=Select(goal="toy_leads", kind="toy_lead", include_status=("new",)),
+        approval_points=(Deliver(kind="send", channel_field="channel", payload=note_payload,
+                                 dedupe_key=note_dedupe, condition=wants_delivery,
+                                 parent_status="approved_dry_run"),),
+        model_role="default",
+        lead_prompt="You write a short note to one company.",
+        record_prompt="Write the note for this company and save it.",
+    )
+    base.update(changes)
+    return GoalSpec(**base)
+
+
+def notes_script(*whatsapp: str, text: Callable[[str], str] | None = None, skip: tuple[str, ...] = (),
+                 tool: str = "save_toy_note") -> Callable[[list[BaseMessage]], AIMessage]:
+    """The map agent of `toy_notes`: one note per lead, on WhatsApp for the companies named, else by email.
+
+    text: the note for a company (default "Hello <company>"). skip: companies it saves
+    without a text, so their record is not complete. tool: the save tool's name.
+    """
+    def step(messages: list[BaseMessage]) -> AIMessage:
+        company = record_in(last_human(messages))["data"]["company"]
+        if tool_results(messages):
+            return say("Saved.")
+        body = "" if company in skip else (text(company) if text else f"Hello {company}")
+        return call(tool, channel="whatsapp" if company in whatsapp else "email", text=body)
+
+    return step
+
+
+class PostInputs(BaseModel):
+    count: int = Field(1, ge=1, le=20, title="How many posts")
+
+
+class ToyPost(BaseModel):
+    title: str
+    channel: str = ""
+    body: str = ""
+
+
+def toy_post_key(data: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", data["title"].lower()).strip("-")
+
+
+def post_payload(record: Any) -> dict[str, Any]:
+    return {"title": record.data["title"], "body": record.data["body"]}
+
+
+def post_dedupe(record: Any) -> str:
+    return f"{record.data['channel']}:{record.key}"
+
+
+def posts_spec(**changes: Any) -> GoalSpec:
+    base: dict[str, Any] = dict(
+        key="toy_posts",
+        title="Toy posts",
+        description="Write posts and publish them after approval.",
+        inputs=PostInputs,
+        executor="agentic",
+        item=ItemSpec(kind="toy_post", model=ToyPost, key=toy_post_key, scope="run",
+                      complete_fields=("channel", "body")),
+        done=(MinItems(n=inputs("count")),),
+        max_steps=20,
+        budget_usd=1.0,
+        budget_step_usd=0.5,
+        max_rounds=1,
+        approval_points=(Deliver(kind="publish", channel_field="channel", payload=post_payload,
+                                 dedupe_key=post_dedupe),),
+        model_role="default",
+        lead_prompt="You write posts for the business below.",
+    )
+    base.update(changes)
+    return GoalSpec(**base)
+
+
+# ---- the compiled graph ------------------------------------------------------------------
+
+
+def closure_of(fn: Any) -> dict[str, Any]:
+    return dict(zip(fn.__code__.co_freevars, (cell.cell_contents for cell in fn.__closure__), strict=True))
+
+
+def agent_tools(graph: Any, lead: str = "lead") -> dict[str, list[Any]]:
+    """Agent name -> the tools its model is given, for the lead and every subagent `task` can start.
+
+    Read from the compiled graph, not from the spec: this is what the model
+    is really handed, deepagents' own tools included.
+    """
+    task = graph.nodes["tools"].bound.tools_by_name["task"]
+    agents = {lead: graph, **closure_of(task.coroutine)["subagent_graphs"]}
+    return {name: list(closure_of(agent.nodes["model"].bound.afunc)["default_tools"])
+            for name, agent in agents.items()}
+
+
 class World:
     """A database, a clients folder and a client with a complete profile."""
 
@@ -474,10 +632,11 @@ class World:
     def root(self) -> Path:
         return self.clients_dir / CLIENT
 
-    def runner(self, models: Models, *, registry: GoalRegistry | None = None) -> GoalRunner:
+    def runner(self, models: Models, *, registry: GoalRegistry | None = None, **options: Any) -> GoalRunner:
         """A new runner object on the same database (what a restart is)."""
         return GoalRunner(self.store, registry=registry or self.registry, clients_dir=self.clients_dir,
-                          model_factory=models, tool_wrapper=self.search, extra_tools=self.tools.defs())
+                          model_factory=models, tool_wrapper=self.search, extra_tools=self.tools.defs(),
+                          **options)
 
 
 def make_registry(tools: ToyTools, *specs: GoalSpec) -> GoalRegistry:

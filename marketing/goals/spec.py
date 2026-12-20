@@ -127,6 +127,10 @@ class ItemSpec:
     complete_fields: fields that must be non-empty for the record to be complete.
     file_fields: fields holding paths (relative to the client folder) of files
         that must exist for the record to be complete.
+    order_by: fields the run's output lists the records by (output.json,
+        output.md, output.csv), e.g. ("date", "channel") for a calendar.
+        Empty: the order they were saved in, which is not an order anyone
+        chose: saves made in one model reply run in parallel.
     """
     kind: str
     model: type[BaseModel]
@@ -137,6 +141,7 @@ class ItemSpec:
     source_field: str | None = None
     source_required: bool = False
     file_fields: tuple[str, ...] = ()
+    order_by: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -188,6 +193,16 @@ class GoalSpec:
         appends the profile block to every prompt; a spec cannot omit it.
     budget_usd: the starting budget; budget_step_usd: what one approved budget
         stop adds.
+    preflight: a module-level function taking nothing and returning "" when
+        the configuration the goal needs is there, or the problem as one
+        sentence for the owner (e.g. "LEADS_SOURCE is treg but TREG_TOKEN is
+        not set."). The runner calls it when a run is started (the start is
+        refused, no run row) and again before each executing segment (the
+        run ends `failed` with the sentence), because configuration can
+        change in between. It is the place for such a check: in a validator
+        of the inputs model a missing setting would look like a bad form
+        field. It reads the environment at call time and is hashed like
+        every other function of a spec.
     """
     key: str
     title: str
@@ -210,6 +225,7 @@ class GoalSpec:
     record_prompt: str = ""
     status: Literal["ready", "spec_only"] = "ready"
     todo: str = ""
+    preflight: Callable[[], str] | None = None
 
     def __post_init__(self) -> None:
         validate_spec(self)
@@ -256,7 +272,7 @@ def validate_spec(spec: GoalSpec) -> None:
         fail("item.model must be a pydantic model class")
     _module_function(item.key, f"Goal {spec.key!r}: item.key")
     item_fields = set(item.model.model_fields)
-    named = [*item.complete_fields, *item.file_fields,
+    named = [*item.complete_fields, *item.file_fields, *item.order_by,
              *(f for f in (item.parent_field, item.source_field) if f is not None)]
     unknown = [f for f in named if f not in item_fields]
     if unknown:
@@ -266,14 +282,26 @@ def validate_spec(spec: GoalSpec) -> None:
     if item.source_required and item.source_field is None:
         fail("item.source_required needs item.source_field")
 
+    if spec.preflight is not None:
+        _module_function(spec.preflight, f"Goal {spec.key!r}: preflight")
+
     if not spec.done:
         fail("no done criterion: a goal must say, in code, when it is done")
+    shown: dict[str, Any] = {}
     for criterion in spec.done:
         if not isinstance(criterion, Criterion):
             fail(f"done contains {criterion!r}, which is not a Criterion")
         for name, value in criterion.params().items():
             if callable(value) and not isinstance(value, type):
                 _module_function(value, f"Goal {spec.key!r}: {criterion.name}.{name}")
+        # A report, the "what is missing" text and the step rows name a
+        # criterion by `display`. Two that check different things under one
+        # name ("LanguageMatches: failed" for the subject or for the body?)
+        # leave the owner and the agent guessing, so the author names them.
+        params = _canonical(criterion)["params"]
+        if shown.setdefault(criterion.display, params) != params:
+            fail(f"done has two {criterion.display} criteria with different parameters, and a report could "
+                 f"not tell them apart: give each a label, e.g. {criterion.name}(..., label=\"subject\")")
 
     for name, value in (("max_steps", spec.max_steps), ("max_rounds", spec.max_rounds)):
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
@@ -405,6 +433,13 @@ def _canonical(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         out = {f.name: _canonical(getattr(value, f.name)) for f in fields(value)
                if not (isinstance(value, GoalSpec) and f.name in _NOT_HASHED)}
+        # A goal without a preflight, an item without an order, hash as they
+        # did before those fields existed, so adding them made no stored
+        # run stale.
+        if isinstance(value, GoalSpec) and value.preflight is None:
+            del out["preflight"]
+        if isinstance(value, ItemSpec) and not value.order_by:
+            del out["order_by"]
         return {"__type__": type(value).__qualname__, **out}
     if isinstance(value, Mapping):
         return {str(k): _canonical(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
