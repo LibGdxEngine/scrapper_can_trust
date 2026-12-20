@@ -28,6 +28,7 @@ from goal_toys import (
     Script,
     ToyTools,
     World,
+    addressed_notes_spec,
     agent_tools,
     call,
     cards_spec,
@@ -45,7 +46,7 @@ from marketing.goals.criteria import ExactPerParent, NoPlaceholder
 from marketing.goals.items import StartRefused
 from marketing.goals.registry import default_registry
 from marketing.goals.runner import GoalRunner, RunStateError
-from marketing.goals.spec import ItemSpec, spec_hash
+from marketing.goals.spec import Deliver, ItemSpec, Select, spec_hash
 from marketing.tools import Toolbox
 
 NOTES = "toy_notes"
@@ -403,15 +404,15 @@ def test_delivering_again_in_a_later_continuation_adds_no_row(tmp_path):
 def test_crash_after_the_outbox_rows_were_written_delivers_nothing_twice(tmp_path, monkeypatch):
     world, runner, run, asked = parked(tmp_path, "Alpha", "Beta")
     runner.answer(asked["email"].id, "approve", client=CLIENT)
-    real, crashes = Store.set_item_status, []
+    real, crashes = Store.set_item_status_if, []
 
-    def crashing(self, item_id, status):
+    def crashing(self, item_id, statuses, status):
         if not crashes:
             crashes.append(1)
             raise sqlite3.OperationalError("disk I/O error")  # the process "dies" after the sender ran
-        return real(self, item_id, status)
+        return real(self, item_id, statuses, status)
 
-    monkeypatch.setattr(Store, "set_item_status", crashing)
+    monkeypatch.setattr(Store, "set_item_status_if", crashing)
     with pytest.raises(sqlite3.OperationalError):
         go(runner.resume(run.id))
     assert runner.run(run.id).status == "failed" and len(outbox_rows(world)) == 2
@@ -652,14 +653,37 @@ def test_parent_status_is_applied_only_to_delivered_items_parents(tmp_path):
     world.store.set_item_status(lead(world, "delta").id, "contacted")  # the owner's, set while the run waited
 
     assert go(runner.resume(run.id)).status == "done"
-    assert delivered_keys(world) == ["alpha/note", "delta/note"]
+    assert delivered_keys(world) == ["alpha/note"]
     assert {key: lead_status(world, key) for key in ("alpha", "beta", "gamma", "delta", "echo")} == {
         "alpha": "approved_dry_run",  # delivered
         "beta": "new",                # approved, but changed since: not delivered
         "gamma": "new",               # left out of the approved subset
-        "delta": "contacted",         # delivered, but the owner's status is the owner's
+        "delta": "contacted",         # approved, but no longer a lead this goal writes to: the owner's status
         "echo": "new",                # its batch was refused
     }
+
+
+def test_parent_status_is_not_written_over_a_status_the_owner_set_at_the_same_moment(tmp_path, monkeypatch):
+    world, runner, run, asked = parked(tmp_path, "Alpha", "Beta")
+    runner.answer(asked["email"].id, "approve", client=CLIENT)
+    real, marked = Store.get_item_by_key, []
+
+    def owner_acts_after_the_read(self, **where):
+        """The lead as it was read; then, before the caller writes, the owner marks it do_not_contact."""
+        found = real(self, **where)
+        delivered = found is not None and found.item_key == "beta" and any(
+            row[0] == "beta/note" for row in outbox_rows(world))
+        if delivered and not marked:
+            marked.append(found.status)
+            Store.set_item_status(self, found.id, "do_not_contact")
+        return found
+
+    monkeypatch.setattr(Store, "get_item_by_key", owner_acts_after_the_read)
+    assert go(runner.resume(run.id)).status == "done"
+    monkeypatch.undo()
+    # Beta's message was already in the outbox when the owner acted; the lead keeps the owner's status.
+    assert marked == ["new"] and delivered_keys(world) == ["alpha/note", "beta/note"]
+    assert (lead_status(world, "alpha"), lead_status(world, "beta")) == ("approved_dry_run", "do_not_contact")
 
 
 def test_item_edited_between_the_question_and_the_answer_is_offered_again_by_redeliver(tmp_path):
@@ -1039,3 +1063,333 @@ def test_the_sender_check_recognises_a_sender():
     assert is_sender(StructuredTool.from_function(lookup, name="publish_post", description="x"))
     assert is_sender(StructuredTool.from_function(outbox.dry_run_path, name="helper", description="x"))
     assert not any(named_like_a_sender(name) for name in ToyTools().defs())
+
+
+# ---- the lead a message is for (review of M6) --------------------------------------------------
+
+
+def set_lead(world, key, status):
+    world.store.set_item_status(lead(world, key).id, status)
+
+
+def set_address(world, key, address):
+    """The lead collected again with another contact: same record, same status, new data."""
+    item = lead(world, key)
+    saved, created = world.store.save_item(CLIENT, item.run_id, "toy_leads", "toy_lead", "client", key,
+                                           {**item.data, "note": address})
+    assert not created and (saved.id, saved.status) == (item.id, item.status)
+
+
+def state(world, runner, run_id):
+    """Everything a read helper must leave alone."""
+    return (runner.run(run_id), runner.approvals(run_id), len(runner.steps(run_id)), outbox_rows(world))
+
+
+MARKED = "the record it was made for is marked do_not_contact"
+REPLIED = "the record it was made for is now replied"
+
+
+def test_lead_closed_between_the_question_and_the_answer_gets_nothing(tmp_path):
+    world, runner, run, asked = parked(tmp_path, "Alpha", "Beta", "Gamma")
+    set_lead(world, "beta", "do_not_contact")  # the owner, while the question waits
+    set_lead(world, "gamma", "replied")        # no longer a lead toy_notes selects (it takes `new`)
+    runner.answer(asked["email"].id, "approve", client=CLIENT)
+
+    done = go(runner.resume(run.id))
+    assert done.status == "done" and delivered_keys(world) == ["alpha/note"]
+    assert settled(runner, run.id) == ["email: delivered 1 of 3 (dry run: written to the outbox)",
+                                       f"email: skipped: {MARKED}: beta/note",
+                                       f"email: skipped: {REPLIED}: gamma/note"]
+    (path,) = runner.dry_run_files(run.id)
+    assert json.loads(path.read_text(encoding="utf-8"))["not_delivered"] == [
+        {"key": "beta/note", "reason": MARKED}, {"key": "gamma/note", "reason": REPLIED}]
+    assert (lead_status(world, "beta"), lead_status(world, "gamma")) == ("do_not_contact", "replied")
+
+    # Asking again does not offer them either: no new question, and the message says why.
+    check = runner.redeliverable(run.id, client=CLIENT)
+    assert (check.possible, check.keys) == (False, ())
+    assert dict(check.skipped) == {MARKED: ("beta/note",), REPLIED: ("gamma/note",)}
+    with pytest.raises(gate.DeliveryRefused, match="nothing to redeliver") as error:
+        runner.redeliver(run.id, client=CLIENT)
+    assert str(error.value) == check.reason and f"1 {MARKED}" in check.reason
+    assert len(runner.approvals(run.id)) == 1 and delivered_keys(world) == ["alpha/note"]
+    # The owner takes one mark back: that message, and only that one, can be asked about again.
+    set_lead(world, "gamma", "new")
+    assert runner.redeliverable(run.id, client=CLIENT).keys == ("gamma/note",)
+    runner.redeliver(run.id, client=CLIENT)
+    (again,) = runner.pending_approvals(run.id)
+    assert [item["key"] for item in again.payload["items"]] == ["gamma/note"]
+
+
+def test_do_not_contact_blocks_delivery_also_for_a_goal_that_forgot_to_exclude_it(tmp_path):
+    forgetful = notes_spec(select=Select(goal="toy_leads", kind="toy_lead"))  # names no status at all
+    world = make_world(tmp_path, leads_spec(), forgetful, posts_spec())
+    seed_leads(world, "Alpha", "Beta", "Gamma")
+    seed_leads(world, "Delta", status="do_not_contact")  # selected all the same: the goal forgot
+    runner, run, _ = notes_run(world)
+    (asked,) = runner.pending_approvals(run.id)
+    # When the batch is formed: the note for Delta was written, and is not put to the owner.
+    assert [item["key"] for item in asked.payload["items"]] == ["alpha/note", "beta/note", "gamma/note"]
+    skipped = [s.summary for s in delivery_steps(runner, run.id, "skipped")]
+    assert skipped == [f"skipped: {MARKED}: delta/note"]
+
+    set_lead(world, "beta", "do_not_contact")
+    set_lead(world, "gamma", "contacted")  # this goal selects such leads: no reason to hold its message
+    runner.answer(asked.id, "approve", client=CLIENT)
+    assert go(runner.resume(run.id)).status == "done"
+    assert delivered_keys(world) == ["alpha/note", "gamma/note"]
+    assert f"email: skipped: {MARKED}: beta/note" in settled(runner, run.id)
+    assert {key: lead_status(world, key) for key in ("alpha", "beta", "gamma", "delta")} == {
+        "alpha": "approved_dry_run", "beta": "do_not_contact", "gamma": "contacted",
+        "delta": "do_not_contact"}
+
+
+def test_follow_up_goal_delivers_to_the_leads_it_selects_by_status(tmp_path):
+    follow_up = notes_spec(select=Select(goal="toy_leads", kind="toy_lead",
+                                         include_status=("approved_dry_run", "contacted")))
+    world = make_world(tmp_path / "follow-up", leads_spec(), follow_up, posts_spec())
+    seed_leads(world, "Alpha", status="approved_dry_run")
+    seed_leads(world, "Beta", status="contacted")
+    seed_leads(world, "Gamma")  # `new`: not a lead for a follow-up
+    runner, run, _ = notes_run(world)
+    (asked,) = runner.pending_approvals(run.id)
+    runner.answer(asked.id, "approve", client=CLIENT)
+    assert go(runner.resume(run.id)).status == "done"
+    assert delivered_keys(world) == ["alpha/note", "beta/note"]
+    assert (lead_status(world, "alpha"), lead_status(world, "beta")) == ("approved_dry_run", "contacted")
+
+    # The status a goal's own delivery sets never blocks that goal: toy_notes selects `new` leads
+    # only, and a lead whose first channel was delivered must still get its second.
+    world, runner, run, asked = parked(tmp_path / "second-channel", "Alpha", "Beta")
+    set_lead(world, "alpha", "approved_dry_run")
+    runner.answer(asked["email"].id, "approve", client=CLIENT)
+    assert go(runner.resume(run.id)).status == "done" and delivered_keys(world) == ["alpha/note", "beta/note"]
+
+
+def bare_payload(record, parent):
+    return {"text": record.data["text"], "made_for": None if parent is None else parent["company"]}
+
+
+def bare_dedupe(record, parent):
+    return f"bare:{record.key}:{parent is None}"
+
+
+def test_payload_built_from_the_lead_voids_the_approval_when_the_lead_changes(tmp_path):
+    world = make_world(tmp_path, leads_spec(), addressed_notes_spec(), posts_spec())
+    seed_leads(world, "Alpha", "Beta")
+    set_address(world, "alpha", "hello@alpha.example")
+    set_address(world, "beta", "info@beta.example")
+    runner, run, _ = notes_run(world)
+    (asked,) = runner.pending_approvals(run.id)
+    # The address is the lead's, and it is in what the owner is shown and in what is hashed.
+    assert [(item["key"], item["payload"]["to"], item["dedupe_key"]) for item in asked.payload["items"]] == [
+        ("alpha/note", "hello@alpha.example", "email:alpha:first-contact"),
+        ("beta/note", "info@beta.example", "email:beta:first-contact")]
+    assert "to: info@beta.example" in asked.payload["items"][1]["text"]
+
+    set_address(world, "beta", "sales@beta.example")  # the note itself is untouched
+    runner.answer(asked.id, "approve", client=CLIENT)
+    assert go(runner.resume(run.id)).status == "done"
+    assert [(row[0], row[3]["to"]) for row in outbox_rows(world)] == [("alpha/note", "hello@alpha.example")]
+    assert [s.summary for s in delivery_steps(runner, run.id, "skipped")] == [
+        "email: skipped: changed since it was approved: beta/note"]
+
+    # Asked again, with the address as it is now.
+    assert runner.redeliverable(run.id, client=CLIENT).keys == ("beta/note",)
+    runner.redeliver(run.id, client=CLIENT)
+    (again,) = runner.pending_approvals(run.id)
+    assert [(item["key"], item["payload"]["to"]) for item in again.payload["items"]] == [
+        ("beta/note", "sales@beta.example")]
+    runner.answer(again.id, "approve", client=CLIENT)
+    assert go(runner.resume(run.id)).status == "done"
+    assert [(row[0], row[3]["to"]) for row in outbox_rows(world)][1:] == [("beta/note", "sales@beta.example")]
+
+    # A goal without a parent gets None; a one-argument function is called as before.
+    item = note(world, run, "alpha")
+    two = Deliver(kind="send", channel_field="channel", payload=bare_payload, dedupe_key=bare_dedupe)
+    assert outbox.entry_for(two, item).payload == {"text": "Hello Alpha", "made_for": None}
+    assert outbox.entry_for(two, item, {"company": "Alpha"}).dedupe_key == "bare:alpha/note:False"
+    one = notes_spec().deliver
+    assert outbox.entry_for(one, item, {"company": "ignored"}) == outbox.entry_for(one, item)
+
+
+# ---- stop, and what a surface reads (review of M6) ---------------------------------------------
+
+
+def test_stop_closes_the_unanswered_approvals_with_the_run(tmp_path):
+    world, runner, run, asked = parked(tmp_path, "Alpha", "Beta", whatsapp=("Beta",))
+    runner.answer(asked["email"].id, "approve", client=CLIENT)
+    assert runner.pending_approvals(run.id) == [asked["whatsapp"]]
+
+    stopped = runner.stop(run.id, client=CLIENT)
+    # No surface is left with a question that cannot be answered.
+    assert stopped.status == "stopped" and runner.pending_approvals(run.id) == []
+    email, whatsapp = runner.approvals(run.id)
+    assert (email.status, email.reply, email.decision) == ("approved", "approve", None)  # an answer stands
+    assert (whatsapp.status, whatsapp.reply, whatsapp.decision) == (
+        "refused", gate.STOPPED_REPLY, gate.STOPPED_DECISION)
+    assert whatsapp.decided_at is not None
+    assert [s.summary for s in runner.steps(run.id) if s.kind == "stop"] == [
+        "stopped by the owner; 1 unanswered approval(s) closed"]
+    with pytest.raises(gate.ApprovalError, match="is stopped"):
+        runner.answer(whatsapp.id, "approve", client=CLIENT)
+    assert [(o.key, o.status, o.reason, o.approval_id) for o in runner.delivery_outcomes(run.id)] == [
+        ("alpha/note", "left_out", "the run is stopped", email.id),
+        ("beta/note", "refused", "the run was stopped", whatsapp.id)]
+
+    # Stopping again changes nothing, and nothing was delivered.
+    before = state(world, runner, run.id)
+    assert runner.stop(run.id, client=CLIENT) == stopped and state(world, runner, run.id) == before
+    assert outbox_rows(world) == []
+
+
+def test_delivery_outcomes_say_where_each_record_stands_and_why(tmp_path):
+    world, runner, run, asked = parked(tmp_path, "Alpha", "Beta", "Gamma", "Delta", "Echo", "Foxtrot",
+                                       whatsapp=("Echo",), skip=("Foxtrot",))
+    email, whatsapp = asked["email"].id, asked["whatsapp"].id
+
+    def outcomes():
+        return {o.key: (o.status, o.reason, o.approval_id, o.channel)
+                for o in runner.delivery_outcomes(run.id)}
+
+    waiting = "waiting for the owner's answer"
+    assert outcomes() == {
+        **{f"{name}/note": ("pending", waiting, email, "email")
+           for name in ("alpha", "beta", "gamma", "delta")},
+        "echo/note": ("pending", waiting, whatsapp, "whatsapp"),
+        "foxtrot/note": ("left_out", "not complete", None, "")}
+    assert list(outcomes()) == [item.item_key for item in runner.items(run.id)]
+
+    runner.answer(email, "approve", client=CLIENT, items=["alpha/note", "beta/note", "gamma/note"])
+    runner.answer(whatsapp, "no", client=CLIENT)
+    edit_note(world, run, "beta", text="Hello Beta, again")
+    set_lead(world, "gamma", "do_not_contact")
+    before = state(world, runner, run.id)
+    assert outcomes()["alpha/note"] == ("approved", "approved; it is delivered when the run is resumed",
+                                        email, "email")
+    assert state(world, runner, run.id) == before  # reading wrote nothing
+
+    assert go(runner.resume(run.id)).status == "done"
+    assert outcomes() == {
+        "alpha/note": ("delivered", "", email, "email"),
+        "beta/note": ("left_out", "changed since it was approved", email, "email"),
+        "gamma/note": ("left_out", MARKED, email, "email"),
+        "delta/note": ("refused", "the owner did not approve it", email, "email"),
+        "echo/note": ("refused", "the batch was refused", whatsapp, "whatsapp"),
+        "foxtrot/note": ("left_out", "not complete", None, "")}
+    with pytest.raises(LookupError):
+        runner.delivery_outcomes(run.id, client="other")
+
+    # A run that never asked: delivery was not switched on.
+    quiet = make_world(tmp_path / "quiet")
+    seed_leads(quiet, "Alpha")
+    quiet_runner, quiet_run, _ = notes_run(quiet, deliver=False)
+    assert [(o.key, o.status, o.approval_id) for o in quiet_runner.delivery_outcomes(quiet_run.id)] == [
+        ("alpha/note", "not_asked", None)]
+
+
+def test_redeliverable_says_what_redeliver_would_ask_and_writes_nothing(tmp_path):
+    world, runner, run, asked = parked(tmp_path, "Alpha", "Beta", "Gamma", whatsapp=("Gamma",))
+
+    def check():
+        before = state(world, runner, run.id)
+        result = runner.redeliverable(run.id, client=CLIENT)
+        assert state(world, runner, run.id) == before
+        return result
+
+    def refusal():
+        with pytest.raises(gate.DeliveryRefused) as error:
+            runner.redeliver(run.id, client=CLIENT)
+        return str(error.value)
+
+    # Waiting for answers: the same refusal `redeliver` gives.
+    waiting = check()
+    assert not waiting.possible and "waiting for an answer already" in waiting.reason
+    assert waiting.reason == refusal()
+
+    # Every answer in, not resumed yet: what the answers deliver is not asked about again.
+    runner.answer(asked["email"].id, "approve", client=CLIENT, items=["alpha/note"])
+    runner.answer(asked["whatsapp"].id, "no", client=CLIENT)
+    answered = check()
+    assert (answered.possible, answered.reason, answered.keys) == (True, "", ("beta/note", "gamma/note"))
+    assert delivered_keys(world) == []  # the answers were counted, not applied
+
+    assert go(runner.resume(run.id)).status == "done"
+    finished = check()
+    assert (finished.possible, finished.keys) == (True, ("beta/note", "gamma/note"))
+    with pytest.raises(LookupError):
+        runner.redeliverable(run.id, client="other")
+
+    # A finished run cannot be opened again next to an unfinished run of its goal; and a run
+    # that is not finished is not delivered "again".
+    second = runner.start(CLIENT, NOTES, {"deliver": True})
+    assert "cannot be opened again" in check().reason and "cannot be opened again" in refusal()
+    queued = runner.redeliverable(second.id, client=CLIENT)
+    assert not queued.possible and "is queued; only a finished run" in queued.reason
+    runner.stop(second.id, client=CLIENT)
+    assert "is stopped; only a finished run" in runner.redeliverable(second.id, client=CLIENT).reason
+    assert check() == finished
+
+    # It asks exactly what the check named.
+    runner.redeliver(run.id, client=CLIENT)
+    new = runner.pending_approvals(run.id)
+    assert tuple(item["key"] for approval in new for item in approval.payload["items"]) == finished.keys
+    for approval in new:
+        runner.answer(approval.id, "approve", client=CLIENT)
+    assert go(runner.resume(run.id)).status == "done"
+    nothing = check()
+    assert not nothing.possible and nothing.reason == refusal() and "nothing to redeliver" in nothing.reason
+
+
+# ---- what a tool is handed (review of M6) ------------------------------------------------------
+
+# Every tool gets the store in `Toolbox.services`. These are the store methods (and the sender)
+# behind the gate: a tool or a goal definition that names one could write an outbox row or decide
+# an approval with no owner involved.
+GATE_ONLY = {"add_outbox", "decide", "park", "stop_run", "create_approval"}
+
+
+def gate_references(source):
+    """What `source` names of the outbox writer and of approval decisions, however it gets at them."""
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr in GATE_ONLY:
+            found.add(node.attr)
+        elif isinstance(node, ast.Attribute) and node.attr in ("deliver", "preview") and (
+                isinstance(node.value, ast.Name) and "outbox" in node.value.id):
+            found.add(f"outbox.{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in GATE_ONLY:
+            found.add(node.id)
+        elif isinstance(node, ast.Constant) and node.value in GATE_ONLY:  # getattr(store, "decide")
+            found.add(node.value)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.name for alias in node.names] + [getattr(node, "module", None) or ""]
+            parts = {part for name in names for part in name.split(".")}
+            found.update(f"import {part}" for part in parts & {"outbox", "gate", *GATE_ONLY})
+    return sorted(found)
+
+
+def test_no_tool_or_goal_definition_names_the_outbox_writer_or_an_approval_decision():
+    files = [*sorted((PACKAGE / "tools").rglob("*.py")),
+             *sorted((PACKAGE / "goals" / "definitions").glob("*.py"))]
+    assert len(files) > 10 and (PACKAGE / "goals" / "definitions" / "find_leads.py") in files
+    found = {path.relative_to(PACKAGE).as_posix(): gate_references(path.read_text(encoding="utf-8"))
+             for path in files}
+    assert {name: names for name, names in found.items() if names} == {}
+    # The toy tools of these tests are tools too.
+    assert gate_references(inspect.getsource(ToyTools)) == []
+
+
+def test_the_reference_check_recognises_each_way_in():
+    """The check above is only worth something if it would see one."""
+    assert gate_references("x = services['store'].list_items(run_id=1)") == []
+    assert gate_references("services['store'].add_outbox(1, 2, 'c', 3, 'email', 'k', {})") == ["add_outbox"]
+    assert gate_references("store.decide(approval_id, True, 'approve')") == ["decide"]
+    assert gate_references("getattr(store, 'park')(run_id, ('running',), [])") == ["park"]
+    assert gate_references("from marketing.goals import outbox\noutbox.deliver(store, 1, spec)") == [
+        "import outbox", "outbox.deliver"]
+    assert gate_references("import marketing.goals.gate as g") == ["import gate"]
+    assert gate_references("from marketing.core.store import Store\nwrite = Store.stop_run") == ["stop_run"]
+    # The modules that are allowed to: the gate and the sender name them, which is what is being kept out.
+    assert "decide" in gate_references((PACKAGE / "goals" / "gate.py").read_text(encoding="utf-8"))
+    assert "add_outbox" in gate_references((PACKAGE / "goals" / "outbox.py").read_text(encoding="utf-8"))

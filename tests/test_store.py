@@ -630,3 +630,70 @@ def test_rows_are_frozen_dataclasses(st):
     run = new_run(st)
     with pytest.raises(AttributeError):
         run.status = "done"  # type: ignore[misc]
+
+
+# ---- review of M6: a conditional status, and stopping a run with its questions -------------------
+
+
+def test_item_status_is_set_only_while_it_is_one_of_the_expected(st):
+    _, item, _ = seed(st)
+    assert item.status == "new"
+    # Someone else (the owner) set a status after the caller read `new`.
+    st.set_item_status(item.id, "do_not_contact")
+    assert st.set_item_status_if(item.id, ("new",), "approved_dry_run") is None
+    assert st.get_item(item.id).status == "do_not_contact"
+    changed = st.set_item_status_if(item.id, ("new", "do_not_contact"), "new")
+    assert changed is not None and changed.status == "new" and st.get_item(item.id).status == "new"
+    assert st.set_item_status_if(item.id, ("new",), "approved_dry_run").status == "approved_dry_run"
+    # A tombstone is never brought back, whatever the caller expects; a missing record is "not set".
+    st.tombstone_item(item.id)
+    assert st.set_item_status_if(item.id, ("deleted", "approved_dry_run"), "new") is None
+    assert st.get_item(item.id).deleted and st.set_item_status_if(10_000, ("new",), "contacted") is None
+    for bad in ("deleted", ""):
+        with pytest.raises(ValueError):
+            st.set_item_status_if(item.id, ("new",), bad)
+
+
+def test_stopping_a_run_closes_its_unanswered_approvals_in_the_same_transaction(st, monkeypatch):
+    run = new_run(st)
+    st.update_run(run.id, status="running")
+    answered, open_point, open_budget = st.park(run.id, ("running",), [
+        ("point", "confirm", {"question": "a"}), ("point", "images", {"question": "b"}),
+        ("budget", "budget", {"question": "c"})])
+    assert st.decide(answered.id, True, "approve")
+    other = new_run(st, goal="other")
+    untouched = st.create_approval(other.id, "point", "confirm", {})
+
+    # Not in one of the statuses: nothing is written, neither the status nor an approval.
+    assert st.stop_run(run.id, ("running",), reason="stopped", reply="closed") is None
+    assert st.get_run(run.id).status == "waiting_approval" and len(st.pending_approvals(run.id)) == 2
+
+    stopped = st.stop_run(run.id, ("waiting_approval", "failed"), reason="stopped",
+                          reply="closed: the run was stopped", decision={"closed": "the run was stopped"})
+    assert (stopped.status, stopped.reason) == ("stopped", "stopped") and stopped.finished_at is not None
+    assert st.pending_approvals(run.id) == []
+    by_id = {approval.id: approval for approval in st.list_approvals(run.id)}
+    assert (by_id[answered.id].status, by_id[answered.id].reply) == ("approved", "approve")
+    for closed in (by_id[open_point.id], by_id[open_budget.id]):
+        assert (closed.status, closed.reply, closed.decision) == (
+            "refused", "closed: the run was stopped", {"closed": "the run was stopped"})
+        assert closed.decided_at is not None
+    # Another run's question is not this run's.
+    assert st.pending_approvals(other.id) == [untouched]
+    # A second stop finds a closed run; an answer that comes late does not reopen anything.
+    assert st.stop_run(run.id, ("waiting_approval", "failed"), reason="stopped", reply="again") is None
+    assert not st.decide(open_point.id, True, "approve")
+    assert st.get_approval(open_point.id).reply == "closed: the run was stopped"
+
+    # Both writes or neither: a failure after the run row was written takes that write back.
+    third = new_run(st, goal="third")
+    waiting = st.create_approval(third.id, "point", "confirm", {})
+
+    def cannot_encode(value):
+        raise RuntimeError("the decision cannot be stored")
+
+    monkeypatch.setattr(store, "_dump", cannot_encode)
+    with pytest.raises(RuntimeError, match="cannot be stored"):
+        st.stop_run(third.id, ("queued",), reason="stopped", reply="closed", decision={"closed": "x"})
+    monkeypatch.undo()
+    assert st.get_run(third.id).status == "queued" and st.pending_approvals(third.id) == [waiting]

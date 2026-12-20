@@ -12,6 +12,7 @@ import pytest
 from pydantic import BaseModel, Field
 
 from marketing.goals import registry as registry_module
+from marketing.goals import spec as spec_module
 from marketing.goals.channels import lead_key
 from marketing.goals.criteria import (
     ContainsName,
@@ -32,6 +33,8 @@ from marketing.goals.spec import (
     SpecError,
     Subagent,
     spec_hash,
+    takes_inputs,
+    takes_parent,
 )
 from marketing.tools import Toolbox
 
@@ -508,3 +511,130 @@ def test_a_toolbox_tool_without_an_effect_cannot_be_built(tmp_path, monkeypatch)
     monkeypatch.setattr(Toolbox, "EFFECTS", {k: v for k, v in Toolbox.EFFECTS.items() if k != "search"})
     with pytest.raises(RuntimeError, match="search"):
         Toolbox(tmp_path)
+
+
+# ---- Deliver functions that read the parent --------------------------------------------------
+
+
+def toy_payload_to(record: Record, parent) -> dict:
+    return {"to": parent["company"], "body": record.data["body"]}
+
+
+def toy_dedupe_to(record: Record, parent) -> str:
+    return f"{parent['company']}/{record.data['channel']}"
+
+
+def toy_payload_three(record: Record, parent, extra) -> dict:
+    return {}
+
+
+def toy_payload_none() -> dict:
+    return {}
+
+
+def toy_payload_any(*records) -> dict:
+    return {}
+
+
+def test_deliver_functions_take_the_record_or_the_record_and_its_parent():
+    good = map_spec().deliver
+    assert not takes_parent(toy_payload) and not takes_parent(toy_dedupe)
+    assert takes_parent(toy_payload_to) and takes_parent(toy_dedupe_to)
+    # The two forms can be mixed: each function is read on its own.
+    mixed = map_spec(approval_points=(dataclasses.replace(good, payload=toy_payload_to),))
+    both = map_spec(approval_points=(dataclasses.replace(good, payload=toy_payload_to,
+                                                         dedupe_key=toy_dedupe_to),))
+    for name, fn in (("payload", toy_payload_three), ("payload", toy_payload_none),
+                     ("dedupe_key", toy_payload_any)):
+        with pytest.raises(SpecError, match=rf"deliver\.{name} must take \(record\) or \(record, parent\)"):
+            map_spec(approval_points=(dataclasses.replace(good, **{name: fn}),))
+
+    # The form is read from the function, so nothing but the function is in the hash: a goal with
+    # one-argument functions hashes as before the second form existed.
+    assert set(spec_module._canonical(good)) == {"__type__", "kind", "channel_field", "payload",
+                                                 "dedupe_key", "condition", "parent_status"}
+    plain = map_spec(approval_points=(good,))
+    assert len({spec_hash(plain), spec_hash(mixed), spec_hash(both)}) == 3
+    assert spec_hash(plain) == spec_hash(map_spec(approval_points=(dataclasses.replace(good),)))
+
+
+# ---- a preflight that reads the inputs, a file switch, a skip rule ---------------------------
+
+
+def toy_preflight() -> str:
+    return ""
+
+
+def toy_preflight_for(run_inputs) -> str:
+    return "" if run_inputs.count < 40 else "TOY_BULK is not set."
+
+
+def toy_preflight_two(run_inputs, more) -> str:
+    return ""
+
+
+def test_preflight_takes_nothing_or_the_inputs_and_only_the_function_is_hashed():
+    assert not takes_inputs(toy_preflight) and takes_inputs(toy_preflight_for)
+    plain, reading = agentic_spec(preflight=toy_preflight), agentic_spec(preflight=toy_preflight_for)
+    for bad in (toy_preflight_two, toy_payload_any):
+        with pytest.raises(SpecError, match=r"preflight must take nothing or \(inputs\)"):
+            agentic_spec(preflight=bad)
+    # The form is read from the function: the spec has no field for it, so a
+    # zero-argument preflight hashes as it did, and no preflight as before the field existed.
+    assert "preflight" not in spec_module._canonical(agentic_spec())
+    assert spec_module._canonical(plain)["preflight"] == spec_module._canonical(toy_preflight)
+    assert len({spec_hash(agentic_spec()), spec_hash(plain), spec_hash(reading)}) == 3
+
+
+class PictureMessage(Message):
+    picture: str = ""
+
+
+def picture_item(**changes) -> ItemSpec:
+    return dataclasses.replace(
+        ItemSpec(kind="toy_message", model=PictureMessage, key=toy_message_key, scope="run",
+                 complete_fields=("body",), parent_field="lead_key", file_fields=("picture",)), **changes)
+
+
+def test_file_fields_switch_names_a_boolean_input_and_is_hashed_only_when_set():
+    always = map_spec(item=picture_item())
+    switched = map_spec(item=picture_item(file_fields_enabled_by="deliver"))
+    assert "file_fields_enabled_by" not in spec_module._canonical(always.item)
+    assert spec_module._canonical(switched.item)["file_fields_enabled_by"] == "deliver"
+    assert spec_hash(always) != spec_hash(switched)
+
+    for name in ("pictures", "channels"):  # not an input; an input that is not a boolean
+        with pytest.raises(SpecError, match=f"file_fields_enabled_by names '{name}', which is not a boolean"):
+            map_spec(item=picture_item(file_fields_enabled_by=name))
+    with pytest.raises(SpecError, match="file_fields_enabled_by is set but item\\.file_fields is empty"):
+        map_spec(item=picture_item(file_fields=(), file_fields_enabled_by="deliver"))
+
+
+def toy_skip(record: Record, run_inputs) -> str:
+    return "" if record.data.get("website") else "no_channel"
+
+
+def toy_skip_other(record: Record, run_inputs) -> str:
+    return "" if record.data.get("region") else "no_channel"
+
+
+def toy_skip_one(record: Record) -> str:
+    return ""
+
+
+def test_select_skip_is_a_map_goals_two_argument_function_hashed_only_when_set():
+    select = map_spec().select
+    plain = map_spec()
+    skipping = map_spec(select=dataclasses.replace(select, skip=toy_skip))
+    other = map_spec(select=dataclasses.replace(select, skip=toy_skip_other))
+    assert "skip" not in spec_module._canonical(select)  # a goal without one hashes as before
+    assert len({spec_hash(plain), spec_hash(skipping), spec_hash(other)}) == 3
+
+    with pytest.raises(SpecError, match=r"select.skip must take \(record, inputs\)"):
+        map_spec(select=dataclasses.replace(select, skip=toy_skip_one))
+    with pytest.raises(SpecError, match=r"select\.skip must be a module-level function"):
+        map_spec(select=dataclasses.replace(select, skip=lambda record, run_inputs: ""))
+    with pytest.raises(SpecError, match=r"select\.skip is for map goals"):
+        map_spec(executor="agentic", record_prompt="", approval_points=(),
+                 item=dataclasses.replace(map_spec().item, parent_field=None),
+                 done=(MinItems(n=1),), select=dataclasses.replace(select, skip=toy_skip))

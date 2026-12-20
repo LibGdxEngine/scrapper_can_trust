@@ -217,6 +217,15 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def _dump_shown(value: Any) -> str:
+    # What the owner is shown (an approval's payload, an outbox row's) keeps
+    # the order it was built in: an address before a subject before a body,
+    # as the goal's payload function wrote it. Nothing compares these
+    # columns as text, and what is approved is identified by a hash over
+    # canonical JSON (goals/outbox.item_hash), which does not read the order.
+    return json.dumps(value, ensure_ascii=False)
+
+
 def _load(text: str | None) -> Any:
     return None if text is None else json.loads(text)
 
@@ -560,7 +569,7 @@ class Store:
                     row = db.execute(
                         "INSERT INTO approvals (run_id, seq, kind, point, payload_json, asked_at) "
                         "VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
-                        (run_id, seq + offset, kind, point, _dump(payload), now)).fetchone()
+                        (run_id, seq + offset, kind, point, _dump_shown(payload), now)).fetchone()
                     created.append(Approval.from_row(row))
                 db.execute("UPDATE goal_runs SET status = 'waiting_approval', reason = '', error = '', "
                            "finished_at = NULL, updated_at = ? WHERE id = ?", (now, run_id))
@@ -572,6 +581,34 @@ class Store:
             existing = self._unfinished_id(run.client, run.goal)
             raise UnfinishedRunExists(run.client, run.goal, existing) from exc
         return created
+
+    def stop_run(self, run_id: int, statuses: Iterable[str], *, reason: str, reply: str,
+                 decision: Any = None) -> Run | None:
+        """End a run as `stopped` and close its unanswered approvals, in one transaction.
+
+        While the run's status is one of `statuses`: the run becomes
+        `stopped` (with `reason`, `finished_at` now) and every pending
+        approval of it becomes `refused` with `reply` and `decision`.
+        Returns the run, or None when the status was another one (then
+        nothing is written).
+
+        One transaction because a stopped run cannot be answered: a question
+        left pending next to it would be listed by every surface and refused
+        by `answer`. An answer arriving at the same moment either lands
+        first (and stands) or finds the approval closed; never both.
+        """
+        clause, wanted = _in("status", statuses)
+        now = time.time()
+        with self._write() as db:
+            row = db.execute(
+                f"UPDATE goal_runs SET status = 'stopped', reason = ?, finished_at = ?, updated_at = ? "
+                f"WHERE id = ? AND {clause} RETURNING *", (reason, now, now, run_id, *wanted)).fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE approvals SET status = 'refused', reply = ?, decision_json = ?, "
+                       "decided_at = ? WHERE run_id = ? AND status = 'pending'",
+                       (reply, None if decision is None else _dump(decision), now, run_id))
+        return Run.from_row(row)
 
     def list_runs(self, *, client: str | None = None, goal: str | None = None,
                   statuses: Iterable[str] | None = None, limit: int | None = None) -> list[Run]:
@@ -771,6 +808,26 @@ class Store:
                 raise LookupError(f"no item {item_id}")
         return Item.from_row(row)
 
+    def set_item_status_if(self, item_id: int, statuses: Iterable[str], status: str) -> Item | None:
+        """`set_item_status`, but only while the record's status is one of `statuses`.
+
+        Returns the updated record, or None when the status was another one
+        (the row is then left as it is). Check and write are one statement:
+        code that sets a status because of what it read a moment ago (a
+        delivery marking its lead `approved_dry_run` while the lead is still
+        `new`) must not overwrite the `do_not_contact` the owner set in
+        between.
+        """
+        if status == DELETED:
+            raise ValueError("use tombstone_item to delete a record")
+        if not status:
+            raise ValueError("empty item status")
+        clause, wanted = _in("status", [s for s in statuses if s != DELETED])
+        with self._write() as db:
+            row = db.execute(f"UPDATE goal_items SET status = ?, status_at = ? WHERE id = ? AND {clause} "
+                             "RETURNING *", (status, time.time(), item_id, *wanted)).fetchone()
+        return Item.from_row(row) if row else None
+
     def tombstone_item(self, item_id: int) -> Item:
         """Delete a record's content, keep its key: data becomes {}, source_url NULL, status `deleted`.
 
@@ -797,7 +854,7 @@ class Store:
                              (run_id,)).fetchone()[0]
             row = db.execute("INSERT INTO approvals (run_id, seq, kind, point, payload_json, asked_at) "
                              "VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
-                             (run_id, seq, kind, point, _dump(payload), time.time())).fetchone()
+                             (run_id, seq, kind, point, _dump_shown(payload), time.time())).fetchone()
             return Approval.from_row(row)
 
     def get_approval(self, approval_id: int) -> Approval | None:
@@ -852,7 +909,7 @@ class Store:
                 "INSERT INTO outbox (approval_id, item_id, client, run_id, channel, dedupe_key, "
                 "payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT DO NOTHING RETURNING id",
-                (approval_id, item_id, client, run_id, channel, dedupe_key, _dump(payload),
+                (approval_id, item_id, client, run_id, channel, dedupe_key, _dump_shown(payload),
                  time.time())).fetchone()
         return row is not None
 

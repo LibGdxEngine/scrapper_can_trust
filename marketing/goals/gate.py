@@ -39,6 +39,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,7 @@ from marketing.core import settings as _settings  # noqa: F401  (loads .env befo
 from marketing.core.store import UNFINISHED_STATUSES, Approval, Run, Store
 from marketing.goals import outbox
 from marketing.goals.criteria import Record
+from marketing.goals.items import run_items
 from marketing.goals.ledger import short
 from marketing.goals.spec import GoalSpec
 
@@ -68,6 +70,54 @@ OPEN_STATUSES = (*UNFINISHED_STATUSES, "failed")
 
 # The status a record has until someone sets one (the store's default).
 INITIAL_ITEM_STATUS = "new"
+
+# What `stop` writes into the approvals it closes (Approval.reply, and
+# Approval.decision["closed"]), so a surface can tell "closed with the run"
+# from an owner's refusal.
+STOPPED_REPLY = "closed: the run was stopped"
+STOPPED_DECISION = {"closed": "the run was stopped"}
+
+# Where one record of a run stands in delivery (ItemDelivery.status).
+ITEM_DELIVERED = "delivered"  # it has an outbox row
+ITEM_PENDING = "pending"      # its approval waits for the owner's answer
+ITEM_APPROVED = "approved"    # approved, and the run has not been resumed yet
+ITEM_REFUSED = "refused"      # the owner refused its batch or left it out, or the batch was closed
+ITEM_LEFT_OUT = "left_out"    # not delivered for a reason of its own (changed, its lead closed, not complete)
+ITEM_NOT_ASKED = "not_asked"  # the run never asked about it
+
+# Keys listed in the arguments of one "skipped" step row: enough for every
+# item of a run, so `delivery_outcomes` finds each item's reason there.
+SKIPPED_KEYS = 500
+
+
+@dataclass(frozen=True)
+class ItemDelivery:
+    """Where one record of a run stands in delivery, for a surface to show.
+
+    status: one of the ITEM_* values. reason: why, in words for the owner
+    ("" when delivered). approval_id: the approval that decided it (the one
+    its outbox row came from, or the latest one that listed it); None when
+    it was never in a question. channel: "" when unknown.
+    """
+    key: str
+    status: str
+    reason: str = ""
+    approval_id: int | None = None
+    channel: str = ""
+
+
+@dataclass(frozen=True)
+class Redelivery:
+    """What `GoalRunner.redeliver` would do now: whether it has anything to ask, and why not.
+
+    possible: it would ask. reason: the message `redeliver` would raise
+    with ("" when possible). keys: the records it would ask about.
+    skipped: the records it would leave out, reason -> keys.
+    """
+    possible: bool
+    reason: str = ""
+    keys: tuple[str, ...] = ()
+    skipped: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 class ApprovalError(ValueError):
@@ -190,6 +240,10 @@ def apply_answer(store: Store, approval_id: int, reply: str, *, client: str,
     if approval is None or run is None or run.client != client:
         raise ApprovalError(f"There is no approval {approval_id} for this client.")
     if approval.status != "pending":
+        if run.status == "stopped" and approval.decision == STOPPED_DECISION:
+            # Closed by the stop, not answered by anyone: say so, as before
+            # the stop closed it, instead of returning it like an answer.
+            raise ApprovalError(f"Run {run.id} is stopped; there is nothing left to approve.")
         return approval
     if run.status not in OPEN_STATUSES:
         raise ApprovalError(f"Run {run.id} is {run.status}; there is nothing left to approve.")
@@ -288,8 +342,15 @@ def ask_delivery(store: Store, spec: GoalSpec, run: Run, client_root: Path, *, s
                            approval_id=approval.id, keys=[e["key"] for e in approval.payload["items"]])
     if asked or not again:  # a redelivery with nothing to ask is a message to the owner, not a row
         for reason, keys in skipped.items():
-            _delivery_step(store, run.id, "skipped", f"skipped: {reason}: {_keys(keys)}", keys=keys[:50])
+            _delivery_step(store, run.id, "skipped", f"skipped: {reason}: {_keys(keys)}",
+                           reason=reason, keys=keys[:SKIPPED_KEYS])
     return asked, skipped
+
+
+def _settled(store: Store, run_id: int) -> set[Any]:
+    """Ids of the delivery approvals whose answers were applied (their "delivered" row is the marker)."""
+    return {step.args.get("approval_id") for step in store.list_steps(run_id)
+            if step.kind == "delivery" and step.name == "delivered" and isinstance(step.args, dict)}
 
 
 def settle_delivery(store: Store, spec: GoalSpec, run: Run, client_root: Path) -> str:
@@ -306,13 +367,14 @@ def settle_delivery(store: Store, spec: GoalSpec, run: Run, client_root: Path) -
     A parent's status is set only for a delivered item, and only while the
     parent still has its initial status: a status the owner set (a lead
     marked `contacted`, `replied`, `do_not_contact`) is the owner's, and a
-    tombstone stays a tombstone.
+    tombstone stays a tombstone. "Still" is checked by the statement that
+    writes (Store.set_item_status_if), not by a read before it: the owner
+    can set a status at any moment, from another process.
     """
     point = spec.deliver
     if point is None:
         return ""
-    settled = {step.args.get("approval_id") for step in store.list_steps(run.id)
-               if step.kind == "delivery" and step.name == "delivered" and isinstance(step.args, dict)}
+    settled = _settled(store, run.id)
     reason = ""
     for approval in store.list_approvals(run.id):
         if approval.kind not in outbox.DELIVERY_KINDS:
@@ -326,8 +388,8 @@ def settle_delivery(store: Store, spec: GoalSpec, run: Run, client_root: Path) -
             for row in rows:
                 item = store.get_item(row.item_id)
                 parent = outbox.parent_of(store, spec, run, item) if item is not None else None
-                if parent is not None and parent.status == INITIAL_ITEM_STATUS:
-                    store.set_item_status(parent.id, point.parent_status)
+                if parent is not None:
+                    store.set_item_status_if(parent.id, (INITIAL_ITEM_STATUS,), point.parent_status)
         left_out: dict[str, list[str]] = {}
         for outcome in result.outcomes:
             if outcome.status not in (outbox.DELIVERED, outbox.ALREADY_DELIVERED):
@@ -338,5 +400,86 @@ def settle_delivery(store: Store, spec: GoalSpec, run: Run, client_root: Path) -
                        approval_id=approval.id, delivered=len(rows), of=total)
         for why, keys in left_out.items():
             _delivery_step(store, run.id, "skipped", f"{approval.point}: skipped: {why}: {_keys(keys)}",
-                           approval_id=approval.id, keys=keys[:50])
+                           approval_id=approval.id, reason=why, keys=keys[:SKIPPED_KEYS])
     return reason
+
+
+# ---- delivery, read for a surface -------------------------------------------------------
+
+
+def approved_not_applied(store: Store, spec: GoalSpec, run: Run) -> set[str]:
+    """Keys the answers already given deliver when the run is resumed. Writes nothing.
+
+    The sender's own checks, run without writing (outbox.preview), over the
+    approved delivery approvals that were not applied yet.
+    """
+    settled = _settled(store, run.id)
+    keys: set[str] = set()
+    for approval in store.list_approvals(run.id):
+        if (approval.kind in outbox.DELIVERY_KINDS and approval.status == "approved"
+                and approval.id not in settled):
+            keys.update(outbox.preview(store, approval.id, spec).keys(outbox.DELIVERED,
+                                                                      outbox.ALREADY_DELIVERED))
+    return keys
+
+
+def delivery_outcomes(store: Store, spec: GoalSpec, run: Run) -> list[ItemDelivery]:
+    """Where every record of the run stands in delivery: one ItemDelivery per record, in output order.
+
+    Built from the approvals, the outbox rows and the reasons the delivery
+    step rows recorded, so a surface shows "delivered / refused / left out,
+    and why" without reading step rows itself. A record listed in several
+    approvals (asked again by a redelivery) is reported by its latest one;
+    an outbox row always wins. Empty for a goal that delivers nothing.
+    """
+    if spec.deliver is None:
+        return []
+    rows = {row.item_id: row for row in store.list_outbox(run_id=run.id)}
+    settled = _settled(store, run.id)
+    reasons: dict[tuple[Any, str], str] = {}  # (approval id or None, key) -> the latest reason recorded
+    for step in store.list_steps(run.id):
+        if step.kind == "delivery" and step.name == "skipped" and isinstance(step.args, dict):
+            for key in step.args.get("keys") or []:
+                reasons[(step.args.get("approval_id"), str(key))] = str(step.args.get("reason") or "")
+    latest: dict[str, tuple[Approval, dict[str, Any]]] = {}
+    for approval in store.list_approvals(run.id):
+        if approval.kind in outbox.DELIVERY_KINDS:
+            for entry in outbox.stored_entries(approval):
+                latest[str(entry["key"])] = (approval, entry)
+
+    def asked(key: str) -> ItemDelivery:
+        approval, entry = latest[key]
+        channel = str(entry.get("channel") or "")
+        named = approval.decision.get("items") if isinstance(approval.decision, dict) else None
+        if approval.status == "pending":
+            status, reason = ITEM_PENDING, "waiting for the owner's answer"
+        elif approval.status != "approved":
+            closed = approval.decision.get("closed") if isinstance(approval.decision, dict) else None
+            status, reason = ITEM_REFUSED, str(closed or "the batch was refused")
+        elif isinstance(named, list) and key not in {str(k) for k in named}:
+            status, reason = ITEM_REFUSED, "the owner did not approve it"
+        elif approval.id not in settled and run.status in OPEN_STATUSES:
+            status, reason = ITEM_APPROVED, "approved; it is delivered when the run is resumed"
+        elif approval.id not in settled:
+            status, reason = ITEM_LEFT_OUT, f"the run is {run.status}"
+        else:
+            status, reason = ITEM_LEFT_OUT, reasons.get((approval.id, key)) or "not delivered"
+        return ItemDelivery(key, status, reason, approval.id, channel)
+
+    out: list[ItemDelivery] = []
+    seen: set[str] = set()
+    for item in run_items(store, spec, run):
+        key = item.item_key
+        seen.add(key)
+        row = rows.get(item.id)
+        if row is not None:
+            out.append(ItemDelivery(key, ITEM_DELIVERED, "", row.approval_id, row.channel))
+        elif key in latest:
+            out.append(asked(key))
+        elif reasons.get((None, key)):
+            out.append(ItemDelivery(key, ITEM_LEFT_OUT, reasons[(None, key)]))
+        else:
+            out.append(ItemDelivery(key, ITEM_NOT_ASKED, "the run has not asked about it"))
+    # A record that was asked about and deleted afterwards.
+    out.extend(asked(key) for key in latest if key not in seen)
+    return out

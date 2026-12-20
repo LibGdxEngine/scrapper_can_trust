@@ -29,7 +29,7 @@ from marketing.goals.criteria import CheckContext, Criterion, Record, Ref
 
 __all__ = [
     "BeforeRun", "CheckContext", "Deliver", "GoalSpec", "ItemSpec", "Record", "Select",
-    "SelectionLookup", "SpecError", "Subagent", "spec_hash",
+    "SelectionLookup", "SpecError", "Subagent", "spec_hash", "takes_inputs", "takes_parent",
 ]
 
 EXECUTORS = ("agentic", "map")
@@ -52,6 +52,37 @@ def _module_function(fn: Any, where: str) -> None:
     if not qualname or "<lambda>" in qualname or "<locals>" in qualname:
         raise SpecError(f"{where} must be a module-level function (no lambda or nested function), "
                         f"got {qualname or fn!r}")
+
+
+def _positional(fn: Any) -> int | None:
+    """How many positional arguments `fn` takes, or None when it takes any number or cannot be read."""
+    try:
+        parameters = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters):
+        return None
+    return sum(1 for p in parameters
+               if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD))
+
+
+def takes_parent(fn: Any) -> bool:
+    """Whether a `Deliver.payload` / `Deliver.dedupe_key` function is the two-argument form.
+
+    Decided by the function's own signature, so a spec says it once, by how
+    the function is written, and the function's source (already in the spec
+    hash) is the only thing that changes when a goal moves to the new form.
+    """
+    return _positional(fn) == 2
+
+
+def takes_inputs(fn: Any) -> bool:
+    """Whether a `GoalSpec.preflight` function is the one-argument form, `preflight(inputs)`.
+
+    Read from the signature like `takes_parent`, for the same reason: a
+    preflight that takes nothing keeps working and keeps its hash.
+    """
+    return _positional(fn) == 1
 
 
 # --- parts of a spec ----------------------------------------------------------------
@@ -94,6 +125,18 @@ class Select:
         exclude_status (the runner's selection, the spec hash) sees it.
     predicate: predicate(record, inputs, lookup) -> bool, for relations such as
         "leads without a message on a requested channel".
+    skip: skip(record, inputs) -> str, map goals only: the reason a selected
+        record needs no agent ("no_channel"), or "" when it does. Asked in
+        code before the record's first model call; a record with a reason
+        gets no call, is settled at once with a `skipped: <reason>` step row
+        and is listed with the reason in the run's output and report. A
+        lead nothing can be written to would otherwise cost one model call
+        in every run, because it stays selected: it has no message. It
+        changes nothing about what the done criteria expect: a criterion
+        that wants a record for such a parent still fails, so the goal says
+        the same thing there (ExactPerParent's `fits`), from the same
+        function. A predicate cannot do this: a record it leaves out is not
+        in the run, so the owner is not told about it.
     run_input: name of an input holding the upstream run id to select from
         (None, or an empty input: the latest finished upstream run for
         run-scoped kinds, every record for client-scoped kinds).
@@ -106,6 +149,7 @@ class Select:
     predicate: Callable[[Record, BaseModel, SelectionLookup], bool] | None = None
     run_input: str | None = None
     keys_input: str | None = None
+    skip: Callable[[Record, BaseModel], str] | None = None
 
     def __post_init__(self) -> None:
         if DELETED in self.include_status:
@@ -127,6 +171,12 @@ class ItemSpec:
     complete_fields: fields that must be non-empty for the record to be complete.
     file_fields: fields holding paths (relative to the client folder) of files
         that must exist for the record to be complete.
+    file_fields_enabled_by: the name of a boolean input; while that input is
+        false the file fields are not needed for a record to be complete (a
+        post is complete without its image in a run that makes no images).
+        Empty: the file fields are always needed. Every reader of "complete"
+        goes through `items.missing_fields`, so the save tool, the map
+        executor and delivery agree.
     order_by: fields the run's output lists the records by (output.json,
         output.md, output.csv), e.g. ("date", "channel") for a calendar.
         Empty: the order they were saved in, which is not an order anyone
@@ -142,6 +192,7 @@ class ItemSpec:
     source_required: bool = False
     file_fields: tuple[str, ...] = ()
     order_by: tuple[str, ...] = ()
+    file_fields_enabled_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -164,15 +215,27 @@ class Deliver:
 
     condition: condition(inputs) -> bool; None means always.
     channel_field: the item field naming the channel (one approval per channel).
-    payload: payload(record) -> dict, exactly what the sender would write.
-    dedupe_key: dedupe_key(record) -> str, unique per client in the outbox.
+    payload: payload(record) -> dict, exactly what the sender would write;
+        or payload(record, parent), where `parent` is the data of the record
+        the item was made for (a lead) as it is stored now, or None for a
+        goal without a parent. The address a message goes to lives on the
+        parent, and only what the payload holds is shown to the owner and
+        hashed: with the two-argument form a lead collected again with
+        another contact voids the approval of its message.
+    dedupe_key: dedupe_key(record) -> str, unique per client in the outbox;
+        or dedupe_key(record, parent), the same way.
     parent_status: the status the parent record gets when its item is
         approved (e.g. "approved_dry_run"), or None.
+
+    Which form a function has is read from its signature (`takes_parent`):
+    one positional argument or two, nothing else.
     """
     kind: Literal["send", "publish"]
     channel_field: str
-    payload: Callable[[Record], Mapping[str, Any]]
-    dedupe_key: Callable[[Record], str]
+    # The second argument is typed Any so that a goal with a parent can
+    # annotate it as a Mapping and a goal that may have none as optional.
+    payload: Callable[[Record], Mapping[str, Any]] | Callable[[Record, Any], Mapping[str, Any]]
+    dedupe_key: Callable[[Record], str] | Callable[[Record, Any], str]
     condition: Callable[[BaseModel], bool] | None = None
     parent_status: str | None = None
 
@@ -193,7 +256,10 @@ class GoalSpec:
         appends the profile block to every prompt; a spec cannot omit it.
     budget_usd: the starting budget; budget_step_usd: what one approved budget
         stop adds.
-    preflight: a module-level function taking nothing and returning "" when
+    preflight: a module-level function taking nothing, or the run's validated
+        inputs (`preflight(inputs)`, read from its signature: `takes_inputs`),
+        for a setting only some runs need, such as an image provider when
+        images are on. It returns "" when
         the configuration the goal needs is there, or the problem as one
         sentence for the owner (e.g. "LEADS_SOURCE is treg but TREG_TOKEN is
         not set."). The runner calls it when a run is started (the start is
@@ -225,7 +291,7 @@ class GoalSpec:
     record_prompt: str = ""
     status: Literal["ready", "spec_only"] = "ready"
     todo: str = ""
-    preflight: Callable[[], str] | None = None
+    preflight: Callable[[], str] | Callable[[Any], str] | None = None
 
     def __post_init__(self) -> None:
         validate_spec(self)
@@ -281,9 +347,19 @@ def validate_spec(spec: GoalSpec) -> None:
         fail("item.complete_fields is empty: a record must have a rule for being complete")
     if item.source_required and item.source_field is None:
         fail("item.source_required needs item.source_field")
+    if item.file_fields_enabled_by:
+        switch = spec.inputs.model_fields.get(item.file_fields_enabled_by)
+        if not item.file_fields:
+            fail("item.file_fields_enabled_by is set but item.file_fields is empty")
+        if switch is None or switch.annotation is not bool:
+            fail(f"item.file_fields_enabled_by names {item.file_fields_enabled_by!r}, which is not a "
+                 f"boolean input of {spec.inputs.__name__}")
 
     if spec.preflight is not None:
         _module_function(spec.preflight, f"Goal {spec.key!r}: preflight")
+        if _positional(spec.preflight) not in (0, 1):
+            fail("preflight must take nothing or (inputs): at most one positional argument, not "
+                 f"{inspect.signature(spec.preflight)}")
 
     if not spec.done:
         fail("no done criterion: a goal must say, in code, when it is done")
@@ -317,6 +393,14 @@ def validate_spec(spec: GoalSpec) -> None:
             fail(f"select names goal {spec.select.goal!r} but requires is {spec.requires!r}")
         if spec.select.predicate is not None:
             _module_function(spec.select.predicate, f"Goal {spec.key!r}: select.predicate")
+        if spec.select.skip is not None:
+            _module_function(spec.select.skip, f"Goal {spec.key!r}: select.skip")
+            if _positional(spec.select.skip) != 2:
+                fail(f"select.skip must take (record, inputs), not {inspect.signature(spec.select.skip)}")
+            if spec.executor != "map":
+                # An agentic lead is sent every selected record in one
+                # message; there is no per-record call to leave out.
+                fail("select.skip is for map goals: only they make one model call per selected record")
         input_fields = set(spec.inputs.model_fields)
         for input_name in (spec.select.run_input, spec.select.keys_input):
             if input_name is not None and input_name not in input_fields:
@@ -379,6 +463,9 @@ def validate_spec(spec: GoalSpec) -> None:
                 if fn is None:
                     fail(f"deliver has no {name}: the item has no way to produce it")
                 _module_function(fn, f"Goal {spec.key!r}: deliver.{name}")
+                if _positional(fn) not in (1, 2):
+                    fail(f"deliver.{name} must take (record) or (record, parent): one or two positional "
+                         f"arguments, not {inspect.signature(fn)}")
             if point.condition is not None:
                 _module_function(point.condition, f"Goal {spec.key!r}: deliver.condition")
             if point.channel_field not in item_fields:
@@ -440,6 +527,10 @@ def _canonical(value: Any) -> Any:
             del out["preflight"]
         if isinstance(value, ItemSpec) and not value.order_by:
             del out["order_by"]
+        if isinstance(value, ItemSpec) and not value.file_fields_enabled_by:
+            del out["file_fields_enabled_by"]
+        if isinstance(value, Select) and value.skip is None:
+            del out["skip"]
         return {"__type__": type(value).__qualname__, **out}
     if isinstance(value, Mapping):
         return {str(k): _canonical(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}

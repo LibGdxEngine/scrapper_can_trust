@@ -157,6 +157,11 @@ def markdown(spec: GoalSpec, output: Mapping[str, Any]) -> str:
         detail = f": {criterion['detail']}" if criterion["detail"] else ""
         shown = criterion.get("display") or criterion["name"]
         lines.append(f"- {shown}: {criterion['status'].replace('_', ' ')}{detail}")
+    skipped = output.get("skipped") or []
+    if skipped:
+        # Selected records the goal's `select.skip` left without an agent:
+        # the owner sees which, and why, next to what was made.
+        lines += ["", "## Not worked on", "", *(f"- {entry['key']}: {entry['reason']}" for entry in skipped)]
     lines += ["", "## Records", ""]
     if not records:
         lines.append("No records were saved.")

@@ -73,16 +73,36 @@ def file_in_root(root: Path, value: Any) -> Path | None:
     return path if path.is_file() else None
 
 
-def missing_fields(item: ItemSpec, data: Mapping[str, Any], root: Path) -> list[str]:
+def files_required(item: ItemSpec, inputs: Any = None) -> bool:
+    """Whether the item's file fields count for completeness in a run with these inputs.
+
+    Always, unless the item names a boolean input (`file_fields_enabled_by`)
+    and that input is false. inputs: the run's inputs as stored (a mapping)
+    or validated (a model). Without them, or without the named input, the
+    files are required: not knowing is never a reason to call a record
+    complete.
+    """
+    if not item.file_fields_enabled_by:
+        return True
+    if isinstance(inputs, Mapping):
+        return inputs.get(item.file_fields_enabled_by) is not False
+    return getattr(inputs, item.file_fields_enabled_by, None) is not False
+
+
+def missing_fields(item: ItemSpec, data: Mapping[str, Any], root: Path, inputs: Any = None) -> list[str]:
     """Why a record is not complete: empty `complete_fields`, and `file_fields` without their file.
 
     Complete is a rule of the item, not of the model's opinion: a post with
     images on is complete only when its image file exists (plan, M13).
+    inputs: the run's inputs, which decide whether the files count
+    (`files_required`). The one rule for the save tool's reply, the map
+    executor's "settled" and what delivery offers, so the three agree.
     """
     missing = [name for name in item.complete_fields if _is_empty(data.get(name))]
-    for name in item.file_fields:
-        if file_in_root(root, data.get(name)) is None:
-            missing.append(f"{name} (the file does not exist)")
+    if files_required(item, inputs):
+        for name in item.file_fields:
+            if file_in_root(root, data.get(name)) is None:
+                missing.append(f"{name} (the file does not exist)")
     return missing
 
 
@@ -205,7 +225,7 @@ def make_save_tool(spec: GoalSpec, store: Store, run: Run, context: SaveContext,
                                           source_url=source_url, parent_key=parent_key)
         if stored.deleted:
             return tombstone
-        missing = missing_fields(item, stored.data, root)
+        missing = missing_fields(item, stored.data, root, run.inputs)
         reply = (f"Saved {item.kind} {key!r}." if created
                  else f"Saved {item.kind} {key!r} (it was already stored).")
         if missing:

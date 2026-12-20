@@ -507,6 +507,22 @@ def wants_delivery(run_inputs: Any) -> bool:
     return bool(run_inputs.deliver)
 
 
+def note_payload_to(record: Any, parent: Any) -> dict[str, Any]:
+    """The two-argument form: the address is the lead's (the toy lead keeps it in `note`)."""
+    return {"to": parent["note"], "text": record.data["text"]}
+
+
+def note_dedupe_to(record: Any, parent: Any) -> str:
+    return f"{record.data['channel']}:{parent['company'].lower()}:first-contact"
+
+
+def addressed_notes_spec(**changes: Any) -> GoalSpec:
+    """`toy_notes` whose payload and dedupe key read the lead the note was written for."""
+    return notes_spec(approval_points=(Deliver(
+        kind="send", channel_field="channel", payload=note_payload_to, dedupe_key=note_dedupe_to,
+        condition=wants_delivery, parent_status="approved_dry_run"),), **changes)
+
+
 def notes_spec(**changes: Any) -> GoalSpec:
     base: dict[str, Any] = dict(
         key="toy_notes",
