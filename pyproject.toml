@@ -53,6 +53,11 @@ files = [
     "marketing/core/profile.py",
     "marketing/tools/metering.py",
     "marketing/tools/leads.py",
+    "marketing/tools/media.py",
+    "marketing/tools/messages.py",
+    "marketing/web/goal_jobs.py",
+    "marketing/web/goal_forms.py",
+    "marketing/web/goal_routes.py",
 ]
 follow_imports = "silent"
 ignore_missing_imports = true

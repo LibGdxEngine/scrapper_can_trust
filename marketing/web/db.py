@@ -118,16 +118,39 @@ class Database:
             return db.execute("SELECT * FROM runs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
                               (user_id, limit)).fetchall()
 
+    # Goal runs (core/store.py, table goal_runs, in this same file) count
+    # toward the same limits: a goal run is a run of the account, and its
+    # spend is the service's spend. A goal run belongs to an account through
+    # its client name, the account's workspace "user<id>" (jobs.client_for),
+    # so a goal run started from the terminal with --client user3 counts for
+    # account 3 too. The table exists once a Store has opened the file; a
+    # Database used alone (an older test) has none, and counts runs only.
+
+    @staticmethod
+    def _has_goal_runs(db) -> bool:
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'goal_runs'"
+                          ).fetchone() is not None
+
     def runs_since(self, user_id: int, since: float) -> int:
+        """Agent runs and goal runs the account started since `since`."""
         with self.connect() as db:
-            return db.execute("SELECT COUNT(*) FROM runs WHERE user_id = ? AND created_at >= ?",
-                              (user_id, since)).fetchone()[0]
+            count = db.execute("SELECT COUNT(*) FROM runs WHERE user_id = ? AND created_at >= ?",
+                               (user_id, since)).fetchone()[0]
+            if self._has_goal_runs(db):
+                count += db.execute("SELECT COUNT(*) FROM goal_runs WHERE client = ? AND created_at >= ?",
+                                    (f"user{int(user_id)}", since)).fetchone()[0]
+            return count
 
     def spend_since(self, since: float) -> float:
-        """Recorded cost of every account's runs since `since` (finished runs)."""
+        """Recorded cost of every account's runs since `since`: finished agent runs, and goal
+        runs (whose cost is recorded as they go, so an executing one counts what it spent)."""
         with self.connect() as db:
-            return db.execute("SELECT COALESCE(SUM(cost), 0) FROM runs WHERE created_at >= ?",
-                              (since,)).fetchone()[0]
+            total = db.execute("SELECT COALESCE(SUM(cost), 0) FROM runs WHERE created_at >= ?",
+                               (since,)).fetchone()[0]
+            if self._has_goal_runs(db):
+                total += db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM goal_runs WHERE created_at >= ?",
+                                    (since,)).fetchone()[0]
+            return total
 
     def mark_unfinished_as_stopped(self) -> int:
         """On server start: runs in memory were lost when the server stopped."""

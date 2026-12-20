@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}{{ spec.title }}{% endblock %}
+{% block content %}
+<p><a href="/goals">&larr; Goals</a></p>
+<h1>{{ spec.title }}</h1>
+<p>{{ spec.description }}</p>
+{% if intake_link %}<div class="notice">Complete your <a href="/intake">business profile</a> first.</div>{% endif %}
+{% if existing %}<div class="notice"><a href="/goals/runs/{{ existing }}">Open run {{ existing }}</a></div>{% endif %}
+
+{% if spec.status != "ready" %}
+<div class="notice">This goal is coming soon: it cannot be started yet.</div>
+{% else %}
+<form class="card" method="post" action="/goals/{{ spec.key }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% for f in fields %}
+  <div class="field" id="field-{{ f.name }}">
+    {% if f.kind == "checkbox" %}
+    <label><input type="checkbox" name="{{ f.name }}" {% if values.get(f.name) %}checked{% endif %}>
+      {{ f.title }}</label>
+    {% elif f.kind == "multi" %}
+    <label>{{ f.title }}{% if f.required %} *{% endif %}</label>
+    <div class="row">
+      {% for c in f.choices %}
+      <label style="font-weight:400;margin:0"><input type="checkbox" name="{{ f.name }}" value="{{ c }}"
+        {% if c in values.get(f.name, []) %}checked{% endif %}> {{ c }}</label>
+      {% endfor %}
+    </div>
+    {% else %}
+    <label for="in-{{ f.name }}">{{ f.title }}{% if f.required %} *{% endif %}</label>
+    {% if f.kind == "select" %}
+    <select id="in-{{ f.name }}" name="{{ f.name }}">
+      {% for c in f.choices %}<option value="{{ c }}" {% if values.get(f.name) == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
+    </select>
+    {% elif f.kind == "textarea" %}
+    <textarea id="in-{{ f.name }}" name="{{ f.name }}" dir="auto"
+      {% if f.max_length %}maxlength="{{ f.max_length }}"{% endif %}>{{ values.get(f.name, '') }}</textarea>
+    {% elif f.kind == "list" %}
+    <textarea id="in-{{ f.name }}" name="{{ f.name }}" dir="auto">{{ values.get(f.name, [])|join('\n') }}</textarea>
+    {% elif f.kind in ("integer", "number") %}
+    <input type="number" id="in-{{ f.name }}" name="{{ f.name }}" value="{{ values.get(f.name, '') }}"
+      step="{{ '1' if f.kind == 'integer' else 'any' }}"
+      {% if f.minimum is not none %}min="{{ f.minimum }}"{% endif %}
+      {% if f.maximum is not none %}max="{{ f.maximum }}"{% endif %}>
+    {% else %}
+    <input type="{{ 'date' if f.kind == 'date' else 'text' }}" id="in-{{ f.name }}" name="{{ f.name }}" dir="auto"
+      value="{{ values.get(f.name, '') }}" {% if f.max_length %}maxlength="{{ f.max_length }}"{% endif %}>
+    {% endif %}
+    {% endif %}
+    {% if f.description %}<div class="hint">{{ f.description }}{% if f.kind == "list" %} One per line.{% endif %}</div>{% endif %}
+  </div>
+  {% endfor %}
+  <p class="row"><button type="submit" {% if runs_left == 0 %}disabled{% endif %}>Start</button>
+  <span class="hint">{{ runs_left }} runs left in the next 24 hours.</span></p>
+</form>
+{% endif %}
+{% endblock %}

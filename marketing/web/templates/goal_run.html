@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Run {{ run.id }}{% endblock %}
+{% block head %}{% if executing %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block content %}
+<p><a href="/goals">&larr; Goals</a></p>
+<h1>{{ title }}: run {{ run.id }}</h1>
+<p><span class="status status-{{ run.status }}" id="status" data-status="{{ run.status }}">{{ status_words }}</span>
+{% if executing %} <span class="badge" id="executing">working now; this page refreshes itself</span>{% endif %}
+{% if reason_words %}<br><span class="hint" id="reason">Why: {{ reason_words }}</span>{% endif %}</p>
+{% if run.error %}<div class="error" dir="auto" id="run-error">{{ run.error }}</div>{% endif %}
+{% if note %}<div class="notice" id="note">{{ note }}</div>{% endif %}
+<p class="hint">Cost: ${{ '%.4f'|format(run.cost_usd) }} of a ${{ '%.2f'|format(run.budget_usd) }} budget;
+{{ run.steps }} of {{ run.max_steps }} steps.</p>
+
+<div class="row">
+  {% if can_resume %}
+  <form class="inline" method="post" action="/goals/runs/{{ run.id }}/resume" id="resume-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Resume</button>
+  </form>
+  {% endif %}
+  {% if can_stop %}
+  <form class="inline" method="post" action="/goals/runs/{{ run.id }}/stop" id="stop-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button class="danger" type="submit">Stop</button>
+  </form>
+  {% endif %}
+  {% if can_redeliver %}
+  <form class="inline" method="post" action="/goals/runs/{{ run.id }}/redeliver" id="redeliver-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="secondary" type="submit">Ask me again about what was not delivered</button>
+  </form>
+  {% endif %}
+</div>
+
+{% for a in pending %}
+<form class="card approval" method="post" action="/goals/runs/{{ run.id }}/approvals/{{ a.id }}" id="approval-{{ a.id }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <h2 style="margin-top:0">Your answer is needed</h2>
+  <p dir="auto"><strong>{{ a.payload.get('question', '') }}</strong></p>
+  {% if a.payload.get('summary') %}<p dir="auto">{{ a.payload['summary'] }}</p>{% endif %}
+  {% if a.payload.get('items') %}
+  <p class="hint">Nothing is sent: an approved item is written to the dry-run outbox.</p>
+  {% for item in a.payload['items'] %}
+  <div class="card">
+    <label style="margin-top:0"><input type="checkbox" name="items" value="{{ item.get('key', '') }}" checked>
+      <span class="hint">{{ item.get('channel', '') }}</span> <code>{{ item.get('key', '') }}</code></label>
+    <div class="output item-text" lang="{{ lang }}" dir="{{ dir }}" style="white-space:pre-wrap">{{ item.get('text', '')|ltr }}</div>
+  </div>
+  {% endfor %}
+  <p class="row">
+    <button type="submit" name="action" value="approve">Approve all</button>
+    <button class="secondary" type="submit" name="action" value="approve_selected">Approve the ticked items</button>
+    <button class="danger" type="submit" name="action" value="reject">Reject</button>
+  </p>
+  {% else %}
+  <ul>{% for k, v in a.payload.items() if k not in ('question', 'summary') %}<li>{{ k|replace('_', ' ') }}: {{ cell(v)|ltr }}</li>{% endfor %}</ul>
+  <p class="row">
+    <button type="submit" name="action" value="approve">Approve</button>
+    <button class="danger" type="submit" name="action" value="reject">Reject</button>
+  </p>
+  {% endif %}
+  <p class="hint">Your answer is recorded; press Resume afterwards to continue the run.</p>
+</form>
+{% endfor %}
+
+{% if report.get('unmet') %}
+<h2>Not met yet</h2>
+<ul>{% for text in report['unmet'] %}<li dir="auto">{{ text }}</li>{% endfor %}</ul>
+{% endif %}
+
+<h2>Output</h2>
+{% if records %}
+<div class="scroll">
+<table class="output" id="output" lang="{{ lang }}" dir="{{ dir }}">
+  <tr><th>key</th><th>status</th>{% for c in columns %}<th>{{ c }}</th>{% endfor %}</tr>
+  {% for r in records %}
+  <tr>
+    <td><code>{{ r.get('key', '') }}</code></td>
+    <td>{{ r.get('status', '') }}</td>
+    {% for c in columns %}{% set v = (r.get('data') or {}).get(c) %}
+    <td>{% if is_web_url(v) %}<a href="{{ v }}" rel="noopener noreferrer nofollow">{{ v|ltr }}</a>{% else %}{{ cell(v)|ltr }}{% endif %}</td>
+    {% endfor %}
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% else %}<p class="hint">No records yet.</p>{% endif %}
+
+{% if downloads or dry_runs %}
+<h2>Files</h2>
+<ul id="downloads">
+  {% for name in downloads %}<li><a href="/goals/runs/{{ run.id }}/files/{{ name }}">{{ name }}</a></li>{% endfor %}
+  {% for name in dry_runs %}<li><a href="/goals/runs/{{ run.id }}/outbox/{{ name }}">{{ name }}</a>
+    <span class="hint">(dry-run delivery: nothing was sent)</span></li>{% endfor %}
+</ul>
+{% endif %}
+
+{% if outcomes %}
+<h2>Delivery</h2>
+<table id="delivery">
+  <tr><th>Item</th><th>Channel</th><th>Where it stands</th><th>Why</th></tr>
+  {% for o in outcomes %}
+  <tr><td><code>{{ o.key }}</code></td><td>{{ o.channel }}</td><td>{{ o.status|replace('_', ' ') }}</td><td>{{ o.reason }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if approvals %}
+<h2>Your answers</h2>
+<ul>{% for a in approvals %}
+  <li>{{ a.kind }}{% if a.point and a.point != a.kind %} ({{ a.point }}){% endif %}: {{ a.status }}
+    {% if a.decision is mapping and a.decision.get('items') %}: {{ a.decision['items']|join(', ') }}{% endif %}</li>
+{% endfor %}</ul>
+{% endif %}
+
+<h2>Steps</h2>
+{% if steps %}
+<div class="scroll">
+<table id="steps">
+  <tr><th>#</th><th>Agent</th><th>Kind</th><th>Name</th><th>Summary</th><th>Arguments</th><th>Cost</th></tr>
+  {% for s in steps %}
+  <tr>
+    <td>{{ s.seq }}</td><td>{{ s.agent }}</td><td>{{ s.kind }}</td><td>{{ s.name }}</td>
+    <td dir="auto">{{ s.summary }}</td>
+    <td><code dir="auto">{{ args_text(s.args) }}</code></td>
+    <td>{% if s.cost_usd %}${{ '%.4f'|format(s.cost_usd) }}{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% else %}<p class="hint">No steps yet.</p>{% endif %}
+{% endblock %}

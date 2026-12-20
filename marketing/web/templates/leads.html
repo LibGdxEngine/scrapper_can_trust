@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Your leads{% endblock %}
+{% block content %}
+<p><a href="/goals">&larr; Goals</a></p>
+<h1>Your leads</h1>
+<p class="hint">Businesses your goal runs found, from public listings. Mark what happened with each one;
+a lead marked "do not contact" is never written to. A deleted lead is never collected again.</p>
+{% if leads %}
+<div class="scroll">
+<table>
+  <tr><th>Company</th><th>Status</th><th>Contacts</th><th>Source</th><th>Change</th></tr>
+  {% for lead in leads %}
+  <tr class="lead">
+    <td class="output" lang="{{ lang }}" dir="{{ dir }}">{{ lead.company|ltr }}
+      {% if lead.region %}<br><span class="hint">{{ lead.region|ltr }}</span>{% endif %}</td>
+    <td class="status">{{ lead.status|replace('_', ' ') }}</td>
+    <td class="output" lang="{{ lang }}" dir="{{ dir }}">{% for c in lead.contacts %}{{ c|ltr }}<br>{% else %}<span class="hint">none</span>{% endfor %}</td>
+    <td>{% if is_web_url(lead.source_url) %}<a href="{{ lead.source_url }}" rel="noopener noreferrer nofollow">{{ lead.source_url|ltr }}</a>{% else %}{{ lead.source_url|ltr }}{% endif %}</td>
+    <td>
+      <form class="inline" method="post" action="/leads/status">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="key" value="{{ lead.key }}">
+        <select name="status" aria-label="New status">
+          {% for s in statuses %}<option value="{{ s }}">{{ s|replace('_', ' ') }}</option>{% endfor %}
+        </select>
+        <button class="secondary" type="submit">Set</button>
+      </form>
+      <a href="/leads/delete?key={{ lead.key|urlencode }}">Delete</a>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% else %}<p class="hint">No leads yet. Start the Find leads goal.</p>{% endif %}
+{% endblock %}

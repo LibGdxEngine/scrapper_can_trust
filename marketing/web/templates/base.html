@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Marketing agents{% endblock %}</title>
+{% block head %}{% endblock %}
 <style>
   :root { --ink:#1d2330; --muted:#5f6b7a; --line:#dfe3ea; --bg:#f6f7f9; --accent:#2f5bea; --bad:#b42318; --ok:#067647; }
   * { box-sizing: border-box; }
@@ -38,6 +39,9 @@
   .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   footer { color:var(--muted); font-size:.85rem; padding-bottom: 30px; }
   .inline { display:inline; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; background:#eef0f4; font-size:.85rem; }
+  .output td, .output th { font-size:.92rem; }
+  .scroll { overflow-x:auto; }
 </style>
 </head>
 <body>

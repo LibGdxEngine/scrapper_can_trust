@@ -8,7 +8,8 @@ Settings (environment variables):
     MARKETING_WEB_RUNS_PER_DAY    runs one account may start in 24 hours (default 5)
     MARKETING_WEB_DAILY_USD       spend cap for ALL accounts together per 24 hours (default 50)
     MARKETING_WEB_SECURE_COOKIES  0 = allow cookies over plain HTTP (local testing only)
-plus the run limits in jobs.py and the budget in core/limits.py.
+plus the run limits in jobs.py and the budget in core/limits.py. Goal runs (goal_routes.py,
+goal_jobs.py) count toward the daily run limit and the daily spend cap.
 """
 
 import os
@@ -26,9 +27,12 @@ from marketing.core import intake, profile, registry
 from marketing.core.limits import MAX_USD_PER_REQUEST
 from marketing.core.store import Store
 from marketing.core.workspace import read_brand
-from marketing.web import auth
+from marketing.goals.runner import GoalRunner
+from marketing.web import auth, goal_forms
 from marketing.web.db import DB_PATH, Database
-from marketing.web.jobs import JobManager, RunRefused, list_outputs, output_path
+from marketing.web.goal_jobs import SEGMENT_MINUTES, GoalJobs
+from marketing.web.goal_routes import BUSY, add_goal_routes
+from marketing.web.jobs import JobManager, RunRefused, client_for, list_outputs, output_path
 
 SESSION_COOKIE = "mk_session"
 SESSION_DAYS = 14
@@ -44,15 +48,22 @@ LOGINS_PER_IP = 60         # login attempts per IP per window, checked BEFORE ha
 SIGNUPS_PER_IP_PER_DAY = 3
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+TEMPLATES.env.filters["ltr"] = goal_forms.ltr
+TEMPLATES.env.globals["is_web_url"] = goal_forms.is_web_url
 AGENT_LABELS = {"research": "Market research", "content": "Content"}
 
 
 def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
-               manager_options: dict | None = None) -> FastAPI:
+               manager_options: dict | None = None, goal_options: dict | None = None,
+               goal_segment_minutes: float = SEGMENT_MINUTES) -> FastAPI:
+    """The app. `manager_options` go to the agent runs' JobManager; `goal_options`
+    to the GoalRunner (registry, model_factory, tool_wrapper, services,
+    extra_tools: how a test hands it a scripted model and fake providers)."""
     db = Database(db_path)
     # The goal store lives in the same file (core/store.py), so a test's temp
     # database holds both and the terminal sees the web accounts' profiles.
     store = Store(db_path)
+    goal_runner = GoalRunner(store, clients_dir=clients_dir, **(goal_options or {}))
     email_failures = auth.Limiter(FAILURES_PER_EMAIL, WINDOW_S)
     ip_failures = auth.Limiter(FAILURES_PER_IP, WINDOW_S)
     ip_logins = auth.Limiter(LOGINS_PER_IP, WINDOW_S)
@@ -61,11 +72,20 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db.mark_unfinished_as_stopped()
+        # Goal runs left queued or running belonged to the process that is
+        # gone. They become `interrupted` and are never resumed here: only
+        # their owner's Resume continues one (it can spend money).
+        store.mark_running_as_interrupted()
         app.state.jobs = JobManager(db, clients_dir, **(manager_options or {}))
+        # One semaphore for agent runs and goal segments: MAX_PARALLEL_RUNS
+        # bounds both together.
+        app.state.goal_jobs = GoalJobs(goal_runner, app.state.jobs._slots,
+                                       segment_minutes=goal_segment_minutes)
         yield
         for job in app.state.jobs.jobs.values():
             if job.task and not job.task.done():
                 job.task.cancel()
+        app.state.goal_jobs.cancel_all()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -115,7 +135,16 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
         return response
 
     def runs_left(user_id: int) -> int:
+        # runs_since counts the account's goal runs too (db.py).
         return max(0, RUNS_PER_DAY - db.runs_since(user_id, time.time() - 86400))
+
+    def over_daily_cap(extra_usd: float) -> bool:
+        """Worst case: every active agent run spends its full per-request budget,
+        every executing goal segment its remaining budget, and `extra_usd` more."""
+        jobs = app.state.jobs
+        committed = (db.spend_since(time.time() - 86400) + jobs.active_cost()
+                     + jobs.active_count() * MAX_USD_PER_REQUEST + app.state.goal_jobs.reserved_usd())
+        return committed + extra_usd > DAILY_USD
 
     # ---- accounts ----------------------------------------------------------
 
@@ -234,11 +263,11 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
                                      "Please try again later.")
         jobs = request.app.state.jobs
         # Worst case: every active run, and this one, spends its full per-request budget.
-        committed = (db.spend_since(time.time() - 86400) + jobs.active_cost()
-                     + (jobs.active_count() + 1) * MAX_USD_PER_REQUEST)
-        if committed > DAILY_USD:
+        if over_daily_cap(MAX_USD_PER_REQUEST):
             raise HTTPException(503, "The service has reached its daily capacity. "
                                      "Please try again later.")
+        if request.app.state.goal_jobs.busy(client_for(session["user_id"])):
+            raise HTTPException(429, BUSY)  # an executing goal segment is the account's active run
         try:
             run_id = jobs.start(session["user_id"], agent, message)
         except RunRefused as exc:
@@ -287,6 +316,8 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
         session = require_user(request)
         check_csrf(session, csrf)
         run_or_404(session, run_id)
+        if request.app.state.goal_jobs.busy(client_for(session["user_id"])):
+            raise HTTPException(429, BUSY)
         try:
             ok = request.app.state.jobs.retry(run_id, session["user_id"])
         except RunRefused as exc:
@@ -325,4 +356,6 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
         found = user_file(request, session, path)
         return FileResponse(found, filename=found.name, media_type="application/octet-stream")
 
+    add_goal_routes(app, runner=goal_runner, require_user=require_user, check_csrf=check_csrf,
+                    page=page, runs_left=runs_left, over_daily_cap=over_daily_cap)
     return app
