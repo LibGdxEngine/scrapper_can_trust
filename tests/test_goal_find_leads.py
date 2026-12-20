@@ -1,7 +1,9 @@
 """Goal 1, find leads (M8): one test per acceptance criterion.
 
-treg runs on httpx.MockTransport (the tool's `treg_client` factory is
-replaced, or a client is handed in through the Toolbox's services), Tavily
+treg runs on httpx.MockTransport, handed to the tool through
+`GoalRunner(services={"treg_client": ...})` (the Toolbox's services); the
+default `leads.treg_client()` is made to fail in every test except the one
+about it, so no test reaches it by accident. Tavily runs
 through the Toolbox wrapper seam the runner already has (`tool_wrapper`),
 and the model is a scripted fake (tests/goal_toys.py) that reports usage at a
 real price, so every cost below is a real number. No test reaches the network.
@@ -100,11 +102,14 @@ class FakeTreg:
         return treg.TregClient(transport=httpx.MockTransport(self.handler))
 
 
-@pytest.fixture
-def fake_treg(monkeypatch):
-    fake = FakeTreg()
-    monkeypatch.setattr(leads, "treg_client", fake.client)
-    return fake
+def no_default_client() -> treg.TregClient:
+    raise AssertionError("the tool built its default treg client; the runner's services seam was not used")
+
+
+@pytest.fixture(autouse=True)
+def only_the_services_seam(monkeypatch):
+    """A tool that ignores `services["treg_client"]` fails the test instead of building a real client."""
+    monkeypatch.setattr(leads, "treg_client", no_default_client)
 
 
 class FakeTavily:
@@ -144,6 +149,7 @@ class LeadWorld:
         self.registry = GoalRegistry()
         self.registry.register(SPEC)
         self.tavily = FakeTavily()
+        self.treg = FakeTreg()  # replace before `run` to script treg's answers
         self.models: Models | None = None
 
     @property
@@ -153,7 +159,8 @@ class LeadWorld:
     def runner(self, script: Script | None = None) -> GoalRunner:
         self.models = Models(default=script or Script())
         return GoalRunner(self.store, registry=self.registry, clients_dir=self.clients_dir,
-                          model_factory=self.models, tool_wrapper=self.tavily)
+                          model_factory=self.models, tool_wrapper=self.tavily,
+                          services={"treg_client": self.treg.client()})
 
     def run(self, script: Script, **inputs: Any) -> tuple[GoalRunner, Any]:
         runner = self.runner(script)
@@ -249,7 +256,7 @@ def assert_cost_is_sum_of_steps(world: LeadWorld, run_id: int) -> float:
 
 
 @pytest.mark.parametrize("source", ["treg", "tavily"])
-def test_end_to_end_run_is_done_with_every_criterion_and_a_csv(tmp_path, monkeypatch, fake_treg, source):
+def test_end_to_end_run_is_done_with_every_criterion_and_a_csv(tmp_path, monkeypatch, source):
     monkeypatch.setenv("LEADS_SOURCE", source)
     world = LeadWorld(tmp_path)
     runner, run = world.run(full_script())
@@ -288,18 +295,18 @@ def test_end_to_end_run_is_done_with_every_criterion_and_a_csv(tmp_path, monkeyp
     (finder,) = tool_rows(runner, run.id, "find_businesses")
     if source == "treg":
         assert finder.cost_usd == TREG_COST_MICRO / 1_000_000
-        (request,) = fake_treg.requests
+        (request,) = world.treg.requests
         assert request.url.path == f"/call/{treg.MAPS}"
         assert json.loads(request.content) == {"q": "coffee shop in Cairo", "country": "eg"}
         assert world.tavily.searches == []
     else:
         assert finder.cost_usd == core_tracker.TAVILY_USD_PER_CREDIT  # one basic search
-        assert world.tavily.searches == ["coffee shop in Cairo"] and fake_treg.requests == []
+        assert world.tavily.searches == ["coffee shop in Cairo"] and world.treg.requests == []
     assert assert_cost_is_sum_of_steps(world, run.id) == pytest.approx(run.report["cost_usd"])
 
 
 def test_listing_text_reaches_the_agent_fenced_as_data_and_the_nameless_listing_is_dropped(
-        tmp_path, fake_treg):
+        tmp_path):
     world = LeadWorld(tmp_path)
     _runner, _run = world.run(full_script())
     assert world.models is not None
@@ -314,7 +321,7 @@ def test_listing_text_reaches_the_agent_fenced_as_data_and_the_nameless_listing_
     assert listings_in([answers[-1]])[0]["rating"] == "4.6"
 
 
-def test_an_under_delivering_agent_ends_not_done_naming_min_items(tmp_path, fake_treg):
+def test_an_under_delivering_agent_ends_not_done_naming_min_items(tmp_path):
     world = LeadWorld(tmp_path)
     script = Script(find(), save(business(0), 0), say("That is all I found."))
     _runner, run = world.run(script)
@@ -339,8 +346,8 @@ def test_a_treg_failure_mid_run_is_answered_to_the_agent_and_charged_by_the_rule
         return httpx.Response(status, json={"message": "no luck"}, headers={**refused, **headers})
 
     fake = FakeTreg(maps_ok, failure)
-    monkeypatch.setattr(leads, "treg_client", fake.client)
     world = LeadWorld(tmp_path)
+    world.treg = fake
     script = Script(find(), find("coffee roaster"), save(business(0), 0), save(business(1), 1),
                     say("Saved two leads."))
     runner, run = world.run(script, count=2)
@@ -367,8 +374,8 @@ def test_no_sentinel_key_reaches_a_row_or_an_export(tmp_path, monkeypatch):
                               headers={"X-Treg-Error": "1", "X-Treg-Error-Code": "unauthorized"})
 
     fake = FakeTreg(echo_token, maps_ok)
-    monkeypatch.setattr(leads, "treg_client", fake.client)
     world = LeadWorld(tmp_path)
+    world.treg = fake
     script = Script(find("coffee"), find(), *(save(business(i), i) for i in range(3)), say("Done."))
     _runner, run = world.run(script)
     assert run.status == "done"
@@ -389,7 +396,7 @@ def test_no_sentinel_key_reaches_a_row_or_an_export(tmp_path, monkeypatch):
 # ---- Arabic -------------------------------------------------------------------------------
 
 
-def test_an_arabic_profile_passes_and_keeps_its_text(tmp_path, fake_treg):
+def test_an_arabic_profile_passes_and_keeps_its_text(tmp_path):
     world = LeadWorld(tmp_path, ARABIC_ANSWERS)
     runner, run = world.run(full_script(arabic=True), region="القاهرة")
     assert run.status == "done", run.report
@@ -409,7 +416,7 @@ def test_an_arabic_profile_passes_and_keeps_its_text(tmp_path, fake_treg):
         assert path.relative_to(world.clients_dir).as_posix().isascii()
 
 
-def test_why_fit_in_english_fails_the_language_check_for_an_arabic_profile(tmp_path, fake_treg):
+def test_why_fit_in_english_fails_the_language_check_for_an_arabic_profile(tmp_path):
     world = LeadWorld(tmp_path, ARABIC_ANSWERS)
     _runner, run = world.run(full_script(arabic=True, why=WHY_EN))
     assert run.status == "not_done" and run.reason == "criteria"
@@ -446,7 +453,7 @@ def notes_spec() -> GoalSpec:
         lead_prompt="Write a note.", record_prompt="Write the note for this lead.")
 
 
-def test_a_deleted_lead_is_not_collected_again_and_not_selected(tmp_path, fake_treg):
+def test_a_deleted_lead_is_not_collected_again_and_not_selected(tmp_path):
     world = LeadWorld(tmp_path)
     earlier = world.finished_run()
     stored, _ = world.store.save_item(CLIENT, earlier.id, "find_leads", "lead", "client", "cafenil.example",
@@ -644,11 +651,38 @@ def test_start_refuses_a_run_whose_lead_source_is_not_configured(tmp_path, monke
     monkeypatch.setenv("LEADS_SOURCE", source)
     monkeypatch.setenv("TREG_TOKEN", token)
     world = LeadWorld(tmp_path)
+    # No treg client in the services: with TREG_TOKEN empty none can be built.
+    runner = GoalRunner(world.store, registry=world.registry, clients_dir=world.clients_dir,
+                        model_factory=Models())
     with pytest.raises(StartRefused) as refused:
-        world.runner().start(CLIENT, "find_leads", {"industry": "coffee shops", "count": 3})
+        runner.start(CLIENT, "find_leads", {"industry": "coffee shops", "count": 3})
     for word in words:
         assert word in str(refused.value)
     assert world.store.list_runs(client=CLIENT) == []
+    # A missing key is the goal's preflight, not a bad form field: the inputs alone validate.
+    find_leads.FindLeadsInputs.model_validate({"industry": "coffee shops", "count": 3})
+    assert SPEC.preflight is find_leads.lead_source_preflight
+
+
+def test_execute_fails_with_the_sentence_when_the_source_breaks_after_start(tmp_path, monkeypatch):
+    world = LeadWorld(tmp_path)
+    script = Script(find(), say("Done."))
+    runner = world.runner(script)
+    run = runner.start(CLIENT, "find_leads", {"industry": "coffee shops", "region": "Cairo", "count": 1})
+    monkeypatch.setenv("LEADS_SOURCE", "maps")  # changed between start and execute
+    ended = asyncio.run(runner.execute(run.id))  # raises nothing
+    assert ended.status == "failed"
+    assert ended.error == leads.source_problem() and "LEADS_SOURCE='maps'" in ended.error
+    assert script.calls == [] and world.treg.requests == []  # nothing was asked or paid
+    assert ended.cost_usd == 0
+
+
+def test_without_a_client_in_the_services_the_tool_builds_the_default_one(tmp_path, monkeypatch):
+    fake = FakeTreg()
+    monkeypatch.setattr(leads, "treg_client", fake.client)
+    tool = Toolbox(tmp_path).get("find_businesses")[0]
+    assert "4 business listing(s)" in tool.invoke({"query": "coffee shop", "region": "Cairo"})
+    assert len(fake.requests) == 1
 
 
 def test_the_default_lead_source_is_tavily(monkeypatch):

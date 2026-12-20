@@ -66,9 +66,8 @@ MAX_LEADS = 50
 
 
 class FindLeadsInputs(BaseModel):
-    """What the owner asks for. The validator also checks the lead source's
-    configuration, so `GoalRunner.start` refuses a run that could not search
-    before anything is paid (the runner validates the inputs at start)."""
+    """What the owner asks for. The lead source's configuration is not checked
+    here (a missing key is not a bad form field): see `lead_source_preflight`."""
 
     industry: str = Field(
         min_length=2, max_length=200, title="Kind of business",
@@ -85,12 +84,15 @@ class FindLeadsInputs(BaseModel):
         description="Anything that makes a business a good fit or a bad one, e.g. 'only independent "
                     "shops, no chains'.")
 
-    @model_validator(mode="after")
-    def _source_configured(self) -> FindLeadsInputs:
-        problem = leads.source_problem()
-        if problem:
-            raise ValueError(problem)
-        return self
+
+def lead_source_preflight() -> str:
+    """The goal's preflight: "" when LEADS_SOURCE and its key are set, else the problem for the owner.
+
+    `GoalRunner.start` refuses the run with this sentence before a run row
+    exists, and `execute` ends a run `failed` with it when the configuration
+    changed after the start, before anything is built or paid.
+    """
+    return leads.source_problem()
 
 
 # ---- the lead record ---------------------------------------------------------------------
@@ -302,4 +304,5 @@ SPEC = GoalSpec(
     tools=("find_businesses", "search", "extract"),
     model_role="default",
     lead_prompt=LEAD_PROMPT,
+    preflight=lead_source_preflight,
 )

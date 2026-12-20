@@ -23,8 +23,9 @@ answers the agent with the error text, and counts the failure for the outage
 stop. Each error text says what the agent should do next.
 
 Configuration fails before anything is paid: `source_problem()` names what
-is missing (the lead goal's inputs check it, so `GoalRunner.start` refuses a
-run that could not search), and building the tool raises the same message.
+is missing (it is the lead goal's preflight, so `GoalRunner.start` refuses a
+run that could not search, and `execute` fails one whose configuration broke
+after the start), and building the tool raises the same message.
 """
 
 from __future__ import annotations
@@ -95,8 +96,8 @@ def source_problem() -> str:
 def treg_client() -> treg.TregClient:
     """The treg client the tool uses when the Toolbox's services hold none.
 
-    Module-level so a test can replace it with a client on an
-    httpx.MockTransport (the goal runner fills the Toolbox's services itself).
+    A run gets its client through `GoalRunner(services={"treg_client": ...})`;
+    this default is used only when the services hold none.
     """
     return treg.TregClient()
 
