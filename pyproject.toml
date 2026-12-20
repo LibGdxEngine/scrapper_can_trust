@@ -1,0 +1,58 @@
+# Tool configuration only: this project is not packaged, it runs from the repo
+# (see CLAUDE.md, "Commands"). Dependencies stay in requirements*.txt.
+
+[tool.ruff]
+line-length = 110
+target-version = "py315"
+# tests/ is on sys.path (tests/conftest.py), so its helper modules import by bare name.
+src = [".", "tests"]
+extend-exclude = ["clients", "output", "chrome-profile", "chrome-profiles", "tests/results", "tests/.tool_cache"]
+
+[tool.ruff.lint]
+# Chosen explicitly so a ruff upgrade does not change what is checked.
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = [
+    "RUF001", "RUF002", "RUF003",  # Arabic and typographic characters in strings and comments are intended
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["marketing"]
+
+# The files below predate the lint configuration. They are not edited for
+# lint (the goals work extends the code, it does not rewrite it), so each
+# keeps exactly the rules it failed on the day ruff was added. A new file
+# gets the full rule set; do not add entries here for new code.
+[tool.ruff.lint.per-file-ignores]
+"marketing/agents/ads/agent.py" = ["RUF005"]
+"marketing/core/intake.py" = ["UP035"]
+"marketing/core/tracker.py" = ["E501"]
+"marketing/tools/__init__.py" = ["RUF012"]
+"marketing/tools/links.py" = ["RUF005"]
+"tests/checks.py" = ["E741"]
+"tests/checks_content.py" = ["B905", "E741"]
+"tests/run_cases.py" = ["F401", "I001", "UP041"]
+"tests/test_ads_wiring.py" = ["I001", "RUF005", "RUF059"]
+"tests/test_checks_content.py" = ["I001", "RUF005"]
+"tests/test_content_wiring.py" = ["I001"]
+"tests/test_limits.py" = ["B023", "I001"]
+"tests/test_tools.py" = ["I001"]
+"tests/test_web.py" = ["RUF059"]
+"tests/test_wiring.py" = ["B023", "B905", "I001", "SIM117"]
+"tests/tool_cache.py" = ["SIM105"]
+
+[tool.mypy]
+# Type checks cover the code added for the goals platform. The older modules
+# were written without annotations in mind; they are imported, not checked.
+# Add each new module or package here when it is created.
+python_version = "3.15"
+files = [
+    "marketing/providers",
+    "marketing/goals",
+]
+follow_imports = "silent"
+ignore_missing_imports = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
