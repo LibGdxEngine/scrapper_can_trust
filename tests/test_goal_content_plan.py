@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from goal_toys import ANSWERS, ARABIC_ANSWERS, FakeSearch, Models, Script, call, say
+from goal_toys import ANSWERS, ARABIC_ANSWERS, FakeSearch, Models, Script, call, calls, say
 from marketing.core import profile as profile_module
 from marketing.core.store import Store
 from marketing.core.workspace import Workspace
@@ -283,6 +283,29 @@ def test_a_full_31_day_month_is_done(tmp_path):
     _runner, run = world.run(Script(*saves(plan(JANUARY)), say("Done.")), month=JANUARY)
     assert run.status == "done", run.report
     assert run.report["records"] == 15
+
+
+def test_posts_saved_out_of_date_order_are_listed_by_date_in_the_output_and_csv(tmp_path):
+    items = plan(FEBRUARY)
+    shuffled = [items[i] for i in (7, 2, 11, 0, 5, 9, 1, 10, 4, 8)]
+    # The last two posts in ONE model reply: their saves run in parallel.
+    script = Script(*saves(shuffled),
+                    calls(*(("save_plan_item", items[i]) for i in (6, 3))), say("Done."))
+    world = PlanWorld(tmp_path)
+    runner, run = world.run(script)
+    assert run.status == "done", run.report
+
+    saved_order = [item.data["date"] for item in runner.items(run.id)]
+    assert saved_order != sorted(saved_order)  # the store really holds them out of order
+    expected = sorted((item["date"], item["channel"]) for item in items)
+    output = runner.output(run.id)
+    assert output is not None
+    assert [(r["data"]["date"], r["data"]["channel"]) for r in output["records"]] == expected
+    with open(runner.export_paths(run.id)["csv"], encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [(row["date"], row["channel"]) for row in rows] == expected
+    assert [row["key"] for row in rows] == [content_plan.plan_item_key(item) for item in
+                                            sorted(items, key=lambda i: (i["date"], i["channel"]))]
 
 
 def _next_month_first_day(month: str) -> str:

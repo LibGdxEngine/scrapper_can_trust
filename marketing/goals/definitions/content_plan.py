@@ -240,6 +240,9 @@ ITEM = ItemSpec(
     # The occasion's source, when it is a URL, is the record's source_url
     # (the CSV's source_url column); [UNVERIFIED] stays in the data field.
     source_field="occasion_source",
+    # The output is a calendar: listed by day, then channel, whatever order
+    # the posts were saved in (saves in one model reply run in parallel).
+    order_by=("date", "channel"),
 )
 
 COPY_FIELDS = ("topic", "hook", "call_to_action")
