@@ -815,37 +815,54 @@ class NoPlaceholder(Criterion):
 
 
 # Phrases that make a line an opt-out line, per language (data: extend freely).
-# Matched after normalise_name, so Arabic spelling variants match too.
+# Each is an instruction to opt out or a promise not to write again ("reply
+# STOP", "to unsubscribe", "لإلغاء الاشتراك"), never two common words ("no
+# longer wish", "لا ترغب"), which a sales sentence uses as well ("إذا كنت لا
+# ترغب في خسارة عملائك"). Matched after normalise_name, so Arabic spelling
+# variants match too, and only on the line where an opt-out belongs (OptOutLine).
 OPT_OUT_PHRASES: dict[str, tuple[str, ...]] = {
-    "en": ("unsubscribe", "opt out", "opt-out", "reply stop", "reply \"stop\"", "no longer wish",
-           "don't want to hear", "do not want to hear", "not interested, just reply",
-           "let me know and i won't contact you again", "won't contact you again",
-           "will not contact you again"),
-    "ar": ("إلغاء الاشتراك", "لإلغاء الاشتراك", "لا ترغب", "لا ترغبون", "إذا لم ترغب", "إن لم ترغب",
-           "لن نتواصل معك مرة أخرى", "لن نراسلك مرة أخرى", "أرسل توقف", "رد بكلمة توقف",
-           "لعدم استلام", "لإيقاف الرسائل"),
-    "fr": ("se désabonner", "désabonner", "désinscrire", "ne plus recevoir", "répondez stop",
-           "ne vous contacterai plus", "ne vous recontacterons plus"),
-    "de": ("abmelden", "abbestellen", "nicht mehr erhalten", "antworten sie mit stop",
-           "nicht erneut kontaktieren", "keine weiteren nachrichten"),
-    "es": ("darse de baja", "cancelar la suscripción", "cancelar suscripción", "no quieres recibir",
-           "no desea recibir", "responde stop", "responda stop", "no volveré a escribirte",
-           "no volveremos a escribirte", "no te escribiré más"),
-    "it": ("annullare l'iscrizione", "disiscriverti", "disiscriversi", "non vuoi più ricevere",
-           "non desideri più ricevere", "rispondi stop", "rispondi con stop", "non ti scriverò più"),
-    "pt": ("cancelar a inscrição", "cancelar inscrição", "descadastrar", "não quer mais receber",
-           "não deseja receber", "responda stop", "não escreverei mais"),
-    "nl": ("uitschrijven", "afmelden", "niet meer ontvangen", "geen berichten meer", "antwoord stop",
-           "antwoord met stop", "ik schrijf je niet meer"),
+    "en": ("to unsubscribe", "reply unsubscribe", "reply stop", "to opt out", "we will not contact you again",
+           "we won't contact you again", "i will not contact you again", "i won't contact you again",
+           "remove you from our list", "take you off our list"),
+    "ar": ("لإلغاء الاشتراك", "رد بكلمة توقف", "أرسل كلمة توقف", "أرسل توقف", "لن نتواصل معك مرة أخرى",
+           "لن نتواصل معكم مرة أخرى", "لن نراسلك مرة أخرى", "لإيقاف الرسائل", "لإيقاف هذه الرسائل"),
+    "fr": ("pour vous désabonner", "pour se désabonner", "pour vous désinscrire", "pour ne plus recevoir",
+           "répondez stop", "ne vous contacterai plus", "ne vous contacterons plus",
+           "ne vous recontacterons plus"),
+    "de": ("zum abmelden", "um sich abzumelden", "antworten sie mit stop", "antworten sie stop",
+           "nicht erneut kontaktieren", "keine weiteren nachrichten erhalten möchten",
+           "nicht mehr erhalten möchten"),
+    "es": ("para darte de baja", "para darse de baja", "para cancelar la suscripción", "responde stop",
+           "responda stop", "no volveré a escribirte", "no volveremos a escribirte"),
+    "it": ("per annullare l'iscrizione", "per disiscriverti", "per disiscriversi", "rispondi stop",
+           "rispondi con stop", "non ti scriverò più", "non ti scriveremo più"),
+    "pt": ("para cancelar a inscrição", "para se descadastrar", "para descadastrar", "responda stop",
+           "não escreverei mais", "não voltaremos a escrever"),
+    "nl": ("om je af te melden", "om u af te melden", "antwoord stop", "antwoord met stop",
+           "ik schrijf je niet meer", "we schrijven je niet meer"),
     # No "tr": an opt-out phrase is not written here unless it is certain to be natural and correct.
 }
 
 
+def _lines(text: str) -> list[str]:
+    """The non-empty lines of a text, normalised (normalise_name), in order."""
+    return [line for line in (normalise_name(part) for part in text.splitlines()) if line]
+
+
+def _has_phrase(line: str, phrases: Sequence[str]) -> bool:
+    return any(normalise_name(phrase) in line for phrase in phrases)
+
+
 @dataclass(frozen=True, kw_only=True)
 class OptOutLine(Criterion):
-    """The field contains an opt-out phrase in `language` (OPT_OUT_PHRASES).
-    A language without phrases gives not_checked."""
-    description: ClassVar[str] = "Has an opt-out line."
+    """The LAST non-empty line of the field is an opt-out line in `language` (OPT_OUT_PHRASES).
+
+    Only the last line is read, because that is where an opt-out belongs and
+    what the goals' prompts ask for: a phrase that happens to occur earlier
+    in a sales sentence is not an opt-out. A language without phrases gives
+    not_checked.
+    """
+    description: ClassVar[str] = "Ends with an opt-out line."
     field: str
     language: str | Ref
 
@@ -855,41 +872,55 @@ class OptOutLine(Criterion):
         if not phrases:
             return self._result(NOT_CHECKED, f"no opt-out phrases known for language {lang!r}",
                                 (r.key for r in self.records(ctx)))
-        normalised = [normalise_name(p) for p in phrases]
         verdicts = []
         for r in self.records(ctx):
-            text = normalise_name(_text(get_value(ctx, r, self.field)))
-            verdicts.append((r, any(p in text for p in normalised), f"{self.field} has no opt-out line"))
+            lines = _lines(_text(get_value(ctx, r, self.field)))
+            verdicts.append((r, bool(lines) and _has_phrase(lines[-1], phrases),
+                             f"the last line of {self.field} is not an opt-out line"))
         return self._per_record(verdicts)
 
 
 # Phrases that say a message is the last one, per language (data: extend
-# freely). Matched after normalise_name, like the opt-out phrases. None of
-# them is an opt-out phrase ("we will not contact you again"): the opt-out
-# line every e-mail ends with must not pass as a closing line.
+# freely). Each says it of THIS message ("this is my last message"), so a
+# reference to an earlier one ("in my last message") is not a closing line.
+# Matched after normalise_name, like the opt-out phrases. None of them is an
+# opt-out phrase: the opt-out line every e-mail ends with must not pass as a
+# closing line.
 CLOSING_PHRASES: dict[str, tuple[str, ...]] = {
-    "en": ("last message", "final message", "last email", "final email", "last note", "final note",
-           "last time we write", "last time i write", "won't write again", "will not write again",
-           "won't follow up again", "will not follow up again", "this is the last"),
-    "ar": ("آخر رسالة", "الرسالة الأخيرة", "رسالتنا الأخيرة", "رسالتي الأخيرة", "آخر مرة نكتب",
-           "لن نكتب لكم مرة أخرى", "لن نراسلكم مرة أخرى", "لن نتابع مرة أخرى"),
-    "fr": ("dernier message", "dernier e-mail", "dernière fois", "ne vous écrirons plus",
-           "ne vous écrirai plus"),
-    "de": ("letzte nachricht", "letzte e-mail", "letztes mal", "nicht mehr schreiben",
-           "nicht erneut schreiben"),
+    "en": ("this is my last message", "this is our last message", "this is the last message",
+           "this is my final message", "this is our final message", "this is my last email",
+           "this is our last email", "this is my final email", "this is the last time i write",
+           "this is the last time we write", "i won't write again", "i will not write again",
+           "we won't write again", "we will not write again", "i won't follow up again",
+           "i will not follow up again", "we won't follow up again", "we will not follow up again"),
+    "ar": ("هذه آخر رسالة", "هذه رسالتي الأخيرة", "هذه رسالتنا الأخيرة", "هذه الرسالة الأخيرة",
+           "هذه آخر مرة نكتب", "هذه آخر مرة أكتب", "لن نكتب لكم مرة أخرى", "لن أكتب لكم مرة أخرى",
+           "لن نراسلكم مرة أخرى", "لن نتابع مرة أخرى", "لن أتابع مرة أخرى"),
+    "fr": ("ceci est mon dernier message", "c'est mon dernier message", "ceci est notre dernier message",
+           "c'est notre dernier message", "c'est la dernière fois que je vous écris",
+           "c'est la dernière fois que nous vous écrivons", "je ne vous écrirai plus",
+           "nous ne vous écrirons plus"),
+    "de": ("dies ist meine letzte nachricht", "das ist meine letzte nachricht",
+           "dies ist unsere letzte nachricht", "das ist unsere letzte nachricht",
+           "dies ist meine letzte e-mail", "das ist meine letzte e-mail",
+           "ich werde ihnen nicht mehr schreiben",
+           "wir werden ihnen nicht mehr schreiben"),
     # No other language: a phrase is not written here unless it is certain to be natural and correct.
 }
 
 
 @dataclass(frozen=True, kw_only=True)
 class ClosingLine(Criterion):
-    """The field says, in `language`, that this is the last message (CLOSING_PHRASES).
+    """The closing line of the field says, in `language`, that this is the last message (CLOSING_PHRASES).
 
     For the closing step of a follow-up sequence (`when=Where("is_closing",
-    (True,))`): the business should know it will not be written to again. A
-    language without phrases gives not_checked.
+    (True,))`): the business should know it will not be written to again.
+    The closing line is the last non-empty line, or the line before it when
+    the last line is an opt-out line (OPT_OUT_PHRASES; every e-mail ends with
+    one): a phrase earlier in the text ("In my last message ...") is not a
+    closing line. A language without phrases gives not_checked.
     """
-    description: ClassVar[str] = "Says it is the last message."
+    description: ClassVar[str] = "Its closing line says it is the last message."
     field: str
     language: str | Ref
 
@@ -899,12 +930,14 @@ class ClosingLine(Criterion):
         if not phrases:
             return self._result(NOT_CHECKED, f"no closing phrases known for language {lang!r}",
                                 (r.key for r in self.records(ctx)))
-        normalised = [normalise_name(p) for p in phrases]
+        opt_out = OPT_OUT_PHRASES.get(lang, ())
         verdicts = []
         for r in self.records(ctx):
-            text = normalise_name(_text(get_value(ctx, r, self.field)))
-            verdicts.append((r, any(p in text for p in normalised),
-                             f"{self.field} does not say it is the last message"))
+            lines = _lines(_text(get_value(ctx, r, self.field)))
+            if len(lines) > 1 and _has_phrase(lines[-1], opt_out):
+                lines = lines[:-1]
+            verdicts.append((r, bool(lines) and _has_phrase(lines[-1], phrases),
+                             f"the closing line of {self.field} does not say it is the last message"))
         return self._per_record(verdicts)
 
 

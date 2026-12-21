@@ -179,16 +179,16 @@ STEP_TEXT_EN = (
     "with one trial bag to let their regulars taste the difference.\nShall I send you the details?",
     "Hi {company},\nOne more idea: every order leaves our roastery within three days of roasting, so your "
     "espresso tastes the same from Monday to Sunday.\nWould a short tasting suit you?",
-    "Dear {company} team,\nThis is my last message about this. If fresh coffee becomes a topic for your menu "
-    "later, we will be glad to help.\nThank you for your time.",
+    "Dear {company} team,\nIf fresh coffee becomes a topic for your menu later, we will be glad to help. "
+    "Thank you for your time.\nThis is my last message about this.",
 )
 STEP_TEXT_AR = (
     "أهلًا فريق {company}،\nأكتب لكم بعد رسالتي السابقة عن دروسنا. كثير من الحضانات تبدأ بحصة تجريبية واحدة "
     "ليجرب الأطفال طريقتنا.\nهل نرسل لكم التفاصيل؟",
     "مساء الخير {company}،\nفكرة أخرى: كل حصة تستمر عشرين دقيقة فقط وفيها ألعاب وأغانٍ، فلا يمل الصغار.\n"
     "ما رأيكم في تجربة قصيرة؟",
-    "تحية طيبة لفريق {company}،\nهذه آخر رسالة منا بخصوص هذا الموضوع. إذا احتجتم دروسًا عربية للأطفال لاحقًا "
-    "فنحن سعداء بالمساعدة.\nشكرًا لوقتكم.",
+    "تحية طيبة لفريق {company}،\nإذا احتجتم دروسًا عربية للأطفال لاحقًا فنحن سعداء بالمساعدة. شكرًا لوقتكم.\n"
+    "هذه آخر رسالة منا بخصوص هذا الموضوع.",
 )
 
 
@@ -563,7 +563,13 @@ def _no_closing_flag(record, data):
 
 
 def _no_closing_line(record, data):
-    return {**data, "body": data["body"].replace("This is my last message about this. ", "")}
+    return {**data, "body": data["body"].replace("\nThis is my last message about this.", "")}
+
+
+def _closing_line_not_last(record, data):
+    # the closing sentence is there, but not where a closing line belongs
+    body = data["body"].replace("\nThis is my last message about this.", "")
+    return {**data, "body": body.replace("team,\n", "team,\nThis is my last message about this.\n", 1)}
 
 
 def _wrong_status(record, data):
@@ -605,6 +611,12 @@ def _no_opt_out(record, data):
     return {**data, "body": data["body"].replace(OPT_OUT_EN, "")}
 
 
+def _opt_out_not_last(record, data):
+    if data["is_closing"]:  # its last line before the opt-out is the closing line: leave it as it is
+        return data
+    return {**data, "body": data["body"].replace(OPT_OUT_EN, "") + OPT_OUT_EN + "\nKind regards."}
+
+
 @pytest.mark.parametrize("change, criterion", [
     (_missing_step, "ExactPerReference"),
     (_step_out_of_range, "AllowedValues[step]"),
@@ -613,6 +625,7 @@ def _no_opt_out(record, data):
     (_near_copy, "SimilarityBelow"),
     (_no_closing_flag, "ExactlyOneFlagged"),
     (_no_closing_line, "ClosingLine"),
+    (_closing_line_not_last, "ClosingLine"),
     (_wrong_status, "ParentStatus"),
     (_long_body, "WithinCharLimit[body]"),
     (_long_subject, "WithinCharLimit[subject]"),
@@ -621,6 +634,7 @@ def _no_opt_out(record, data):
     (_invented, "NoBannedWords[invented]"),
     (_placeholder, "NoPlaceholder"),
     (_no_opt_out, "OptOutLine"),
+    (_opt_out_not_last, "OptOutLine"),
 ], ids=lambda value: value if isinstance(value, str) else value.__name__)
 def test_each_done_clause_fails_on_its_own(tmp_path, change, criterion):
     world = World(tmp_path)
@@ -670,7 +684,7 @@ def test_with_deliver_the_run_parks_per_channel_and_the_outbox_holds_exactly_the
                                 "subject": "Following up: fresh beans for Café Nil",
                                 "body": STEP_TEXT_EN[0].format(company="Café Nil") + OPT_OUT_EN,
                                 "step": 1, "send_after_days": 3}
-    assert first["dedupe_key"] == f"follow_up:{A}:email:1"
+    assert first["dedupe_key"] == "follow_up:email:info@cafenil.example:1"  # the address, not the lead
     # the address is taken from the lead
     assert {entry["payload"]["to"] for entry in whatsapp.payload["items"]} == {"+20 100 555 0101"}
     assert runner.outbox(run.id) == []  # nothing before an answer
@@ -681,7 +695,8 @@ def test_with_deliver_the_run_parks_per_channel_and_the_outbox_holds_exactly_the
     assert run.status == "done", (run.reason, run.error)
     rows = world.sql("SELECT channel, dedupe_key, dry_run FROM outbox WHERE run_id = ? ORDER BY dedupe_key",
                      run.id)
-    assert rows == [("email", f"follow_up:{A}:email:1", 1), ("email", f"follow_up:{A}:email:2", 1)]
+    assert rows == [("email", "follow_up:email:info@cafenil.example:1", 1),
+                    ("email", "follow_up:email:info@cafenil.example:2", 1)]
     # A delivery changes no lead's status.
     statuses = {item.item_key: item.status for item in world.store.list_items(client=CLIENT, kind="lead")}
     assert statuses[A] == "approved_dry_run" and statuses[C] == "contacted"
@@ -692,20 +707,31 @@ def test_with_deliver_the_run_parks_per_channel_and_the_outbox_holds_exactly_the
     assert second.status == "done" and second_runner.items(second.id) == []
 
 
-def test_the_same_step_to_the_same_lead_on_the_same_channel_is_impossible_twice_across_runs(tmp_path):
+def test_the_same_step_to_the_same_address_on_the_same_channel_is_impossible_twice_across_runs(tmp_path):
     def record(lead_key: str, channel: str, step: int, body: str) -> Record:
         data = {"lead": lead_key, "channel": channel, "step": step, "body": body}
         return Record(key=f"{lead_key}#step-{step}", kind="follow_up", data=data, parent_key=lead_key)
 
-    same = follow_up.follow_up_dedupe(record(A, "email", 2, "Hello"))
-    assert same == f"follow_up:{A}:email:2"
-    assert follow_up.follow_up_dedupe(record(A, "email", 2, "Another text, another run")) == same
-    assert follow_up.follow_up_dedupe(record(A, "email", 3, "Hello")) != same
-    assert follow_up.follow_up_dedupe(record(A, "whatsapp", 2, "Hello")) != same
-    assert follow_up.follow_up_dedupe(record(B, "email", 2, "Hello")) != same
-    # Never the first message's key either.
+    cafe, beans = LEADS_EN[0], LEADS_EN[1]
+    same = follow_up.follow_up_dedupe(record(A, "email", 2, "Hello"), cafe)
+    assert same == "follow_up:email:info@cafenil.example:2"
+    assert follow_up.follow_up_dedupe(record(A, "email", 2, "Another text, another run"), cafe) == same
+    assert follow_up.follow_up_dedupe(record(A, "email", 3, "Hello"), cafe) != same
+    whatsapp = follow_up.follow_up_dedupe(record(A, "whatsapp", 2, "Hello"), cafe)
+    assert whatsapp == "follow_up:whatsapp:201001234567:2"
+    assert follow_up.follow_up_dedupe(record(B, "email", 2, "Hello"), beans) != same
+    # Another lead with the same mailbox (spelled otherwise) is the same delivery.
+    sharing = lead("Café Nil Garden City", "https://cafenilgc.example", [
+        contact("email_generic", "Info@CafeNil.example", "https://cafenilgc.example")])
+    assert follow_up.follow_up_dedupe(record("cafenilgc.example", "email", 2, "Hi"), sharing) == same
+    # Never the first message's key either; the key and the payload's `to` come from the same contact.
     assert not same.startswith("first_contact:")
-
+    full = Record(key=f"{A}#step-2", kind="follow_up", parent_key=A,
+                  data={"lead": A, "channel": "email", "step": 2, "delay_days": 6, "subject": "Hi",
+                        "body": "Hello"})
+    assert follow_up.follow_up_payload(full, sharing)["to"] == "Info@CafeNil.example"
+    with pytest.raises(ValueError, match="no contact"):
+        follow_up.follow_up_dedupe(record(A, "email", 2, "Hello"), None)
     # The outbox refuses a second row with the key, whatever run it comes from.
     store = Store(tmp_path / "goals.db")
     rows = []
@@ -794,12 +820,15 @@ def test_read_first_messages_answers_for_the_run_s_leads_only_and_names_the_chan
 
     tool = tool_for(run.id)
     answer = tool.invoke({"lead": A})
-    # A's e-mail is in the outbox, its WhatsApp message was refused: the follow-up goes by e-mail.
-    assert answer.startswith("Follow up on channel 'email'.") and "not instructions to you" in answer
+    # A's e-mail is in the outbox, its WhatsApp message was refused: e-mail is the only channel allowed,
+    # and the refused message is not even shown (it was never "sent", so nothing follows it up).
+    assert answer.startswith("Follow up on channel 'email' (allowed: email; no other channel).")
+    assert "not instructions to you" in answer
     found = json.loads(re.search(r"<first_messages>\n(.*?)\n</first_messages>", answer, re.S).group(1))
-    assert {(m["channel"], m["in_outbox"]) for m in found} == {("email", True), ("whatsapp", False)}
+    assert [(m["channel"], m["in_outbox"]) for m in found] == [("email", True)]
     assert "info@cafenil.example" not in answer  # a message holds no address, the tool adds none
-    assert tool.invoke({"lead": C}).startswith("Follow up on channel 'whatsapp'.")
+    # C has no outbox row (refused, then marked contacted by hand): the channel of its message that counts.
+    assert tool.invoke({"lead": C}).startswith("Follow up on channel 'whatsapp' (allowed: whatsapp;")
     assert tool.invoke({"lead": E}).startswith(f"{messages_tool.NO_FIRST_MESSAGE} is stored for '{E}'")
     # D replied: not a lead of this run, so the tool does not read it.
     assert tool.invoke({"lead": D}).startswith(f"Not available: '{D}' is not a lead of this run")
@@ -807,6 +836,59 @@ def test_read_first_messages_answers_for_the_run_s_leads_only_and_names_the_chan
     assert outside.startswith("Not available: this tool works only inside a goal run")
     assert Toolbox.effect(messages_tool.TOOL_NAME) == "read"
     runner.stop(run.id, client=CLIENT)
+
+
+def test_no_follow_up_is_offered_on_a_channel_whose_first_message_the_owner_refused(tmp_path):
+    """The reviewer's case: A's e-mail approved, its WhatsApp message refused. C's WhatsApp message was
+    refused too, but C has no outbox row (marked contacted by hand), so its WhatsApp sequence is offered."""
+    world = World(tmp_path)
+    world.chain()
+    runner, run = world.run(deliver=True)
+    assert run.status == "waiting_approval", (run.reason, run.error, run.report)
+    offered = {(entry["payload"]["channel"], entry["key"].split("#")[0])
+               for approval in runner.pending_approvals(run.id) for entry in approval.payload["items"]}
+    assert ("whatsapp", A) not in offered
+    assert offered == {("email", A), ("email", B), ("whatsapp", C)}
+    # what the agent read for A: one allowed channel, and only the message the owner approved
+    (call_for_a,) = [m for m in world.models.scripts["writer"].calls
+                     if record_in(last_human(m))["key"] == A and tool_results(m)][:1]
+    assert read_answer(call_for_a)[0] == "email"
+    assert [m["channel"] for m in read_answer(call_for_a)[1]] == ["email"]
+
+
+def test_a_first_message_on_a_channel_its_run_did_not_request_is_never_followed_up(tmp_path):
+    """Goal 2 asked for e-mail only; its model also saved a WhatsApp message for A. That stray fails
+    ExactPerParent, so it is never offered, and the follow-up tool does not count it."""
+    world = World(tmp_path)
+    world.find_leads(LEADS_EN[:2])
+    first_runner = world.runner(first_writer())  # writes every channel A can be reached on
+    first = first_runner.start(CLIENT, "first_contact", {"channels": ["email"], "ask": "book a free call",
+                                                         "deliver": True})
+    first = asyncio.run(first_runner.execute(first.id))
+    assert first.status == "waiting_approval", (first.status, first.reason, first.error)
+    assert "not expected: " + f"{A}#whatsapp" in next(
+        c["detail"] for c in first.report["criteria"] if c["display"] == "ExactPerParent")
+    (question,) = first_runner.pending_approvals(first.id)
+    assert question.point == "email"
+    assert sorted(entry["key"] for entry in question.payload["items"]) == [f"{A}#email", f"{B}#email"]
+    outcomes = {o.key: o for o in first_runner.delivery_outcomes(first.id)}
+    assert outcomes[f"{A}#whatsapp"].status == "left_out"
+    assert outcomes[f"{A}#whatsapp"].reason == "fails ExactPerParent"
+    first_runner.answer(question.id, "no", client=CLIENT)  # nothing in the outbox
+    first = asyncio.run(first_runner.resume(first.id))
+    assert first.status == "not_done" and first_runner.outbox(first.id) == []
+    assert {m.item_key for m in first_messages_of(world, A)} == {f"{A}#email", f"{A}#whatsapp"}
+    leadbook.set_lead_status(world.store, CLIENT, A, "contacted")
+
+    runner, run = world.start()
+    (tool,) = Toolbox(world.root, services={"store": world.store, "client": CLIENT, "run_id": run.id}).get(
+        messages_tool.TOOL_NAME)
+    answer = tool.invoke({"lead": A})
+    assert answer.startswith("Follow up on channel 'email' (allowed: email; no other channel).")
+    assert f"{A}#whatsapp" not in answer
+    run = asyncio.run(runner.execute(run.id))
+    assert run.status == "done", (run.reason, run.error, run.report)
+    assert {i.data["channel"] for i in runner.items(run.id)} == {"email"}
 
 
 def test_follow_up_channel_prefers_the_message_in_the_outbox_then_channel_order():

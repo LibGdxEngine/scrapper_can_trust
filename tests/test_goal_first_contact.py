@@ -524,7 +524,7 @@ def test_ac3_with_deliver_the_run_parks_per_channel_and_the_outbox_holds_exactly
     assert first["payload"] == {"to": "info@cafenil.example", "channel": "email",
                                 "subject": "Fresh coffee beans for Café Nil",
                                 "body": message(LEADS_EN[0], "email")["body"]}
-    assert first["dedupe_key"] == "first_contact:cafenil.example:email"
+    assert first["dedupe_key"] == "first_contact:email:info@cafenil.example"  # the address, not the lead
     assert sorted(whatsapp.payload["items"][1]["payload"]) == ["body", "channel", "to"]
     assert whatsapp.payload["items"][1]["payload"]["to"] == "+20 100 555 0101"  # taken from the lead
     assert runner.outbox(run.id) == []  # nothing before an answer
@@ -537,7 +537,7 @@ def test_ac3_with_deliver_the_run_parks_per_channel_and_the_outbox_holds_exactly
     assert run.status == "done", (run.reason, run.error)
     rows = world.sql("SELECT item_id, channel, dedupe_key, dry_run FROM outbox WHERE run_id = ?", run.id)
     ((item_id, channel, dedupe, dry_run),) = rows
-    assert (channel, dedupe, dry_run) == ("email", "first_contact:cafenil.example:email", 1)
+    assert (channel, dedupe, dry_run) == ("email", "first_contact:email:info@cafenil.example", 1)
     approved = world.store.get_item(item_id)
     assert approved is not None and approved.item_key == "cafenil.example#email"
     (row,) = runner.outbox(run.id)
@@ -566,7 +566,7 @@ def test_ac4_after_a_partial_approval_the_run_is_done_does_not_park_again_and_a_
         asyncio.run(world.runner().resume(run.id))  # finished: nothing to continue, nothing asked again
     assert len(runner.approvals(run.id)) == 2
     assert sorted(row.dedupe_key for row in runner.outbox(run.id)) == [
-        "first_contact:deltabakery.example:whatsapp", "first_contact:facebook.com/nilebeans:email"]
+        "first_contact:email:hello@nilebeans.example", "first_contact:whatsapp:201005550101"]
 
     # A second Goal 2 run: every lead has a message from the first run (approved or not).
     second_runner, second = world.run(deliver=True)
@@ -637,7 +637,7 @@ def test_a_lead_closed_between_the_question_and_the_answer_gets_nothing_and_is_n
 
     assert run.status == "done", (run.reason, run.error)
     assert sorted(row.dedupe_key for row in runner.outbox(run.id)) == [
-        "first_contact:cafenil.example:email", "first_contact:cafenil.example:whatsapp"]
+        "first_contact:email:info@cafenil.example", "first_contact:whatsapp:201001234567"]
     statuses = {item.item_key: item.status for item in world.store.list_items(client=CLIENT, kind="lead")}
     assert statuses == {"cafenil.example": "approved_dry_run", "deltabakery.example": "do_not_contact"}
     # Nothing is offered again: the only undelivered message is to the closed lead.
@@ -650,19 +650,77 @@ def test_a_lead_closed_between_the_question_and_the_answer_gets_nothing_and_is_n
     assert runner.redeliverable(run.id, client=CLIENT).keys == ("deltabakery.example#whatsapp",)
 
 
-def test_the_same_first_message_to_the_same_lead_on_the_same_channel_has_one_dedupe_key():
-    def record(run_body: str, lead_key: str, channel: str) -> Record:
-        data = {"lead": lead_key, "channel": channel, "subject": "", "body": run_body}
+def test_the_same_first_message_to_the_same_address_on_the_same_channel_has_one_dedupe_key():
+    def record(body: str, lead_key: str, channel: str) -> Record:
+        data = {"lead": lead_key, "channel": channel, "subject": "", "body": body}
         return Record(key=f"{lead_key}#{channel}", kind="message", data=data, parent_key=lead_key)
 
+    def lead_with(*contacts: dict[str, str], website: str = "https://acme.example") -> dict[str, Any]:
+        return lead("Acme", website, list(contacts))
+
+    page = "https://acme.example/contact"
+    acme = lead_with(contact("email_generic", "info@acme.example", page),
+                     contact("whatsapp_business", "https://wa.me/201001234567", page),
+                     contact("company_page", "https://www.linkedin.com/company/acme/", page))
     # Another run, another text: the same lead and channel is the same delivery.
-    same = first_contact.message_dedupe(record("Hello", "acme.com", "email"))
-    assert same == first_contact.message_dedupe(record("Good morning", "acme.com", "email"))
-    assert same == "first_contact:acme.com:email"
-    assert first_contact.message_dedupe(record("Hello", "acme.com", "whatsapp")) != \
-        first_contact.message_dedupe(record("Hello", "acme.com", "email"))
-    assert first_contact.message_dedupe(record("Hello", "other.com", "email")) != \
-        first_contact.message_dedupe(record("Hello", "acme.com", "email"))
+    same = first_contact.message_dedupe(record("Hello", "acme.example", "email"), acme)
+    assert same == first_contact.message_dedupe(record("Good morning", "acme.example", "email"), acme)
+    assert same == "first_contact:email:info@acme.example"
+    assert first_contact.message_dedupe(record("Hello", "acme.example", "whatsapp"), acme) == \
+        "first_contact:whatsapp:201001234567"
+    assert first_contact.message_dedupe(record("Hello", "acme.example", "linkedin"), acme) == \
+        "first_contact:linkedin:linkedin.com/company/acme"
+    # Another lead with the same address, spelled otherwise, is the same delivery: the key is the address.
+    group = lead_with(contact("email_generic", "INFO@Acme.example ", page),
+                      contact("whatsapp_business", "+20 100 123 4567", page),
+                      contact("company_page", "https://m.linkedin.com/company/acme", page),
+                      website="https://acme-branch.example")
+    for channel in ("email", "whatsapp", "linkedin"):
+        assert first_contact.message_dedupe(record("Hi", "acme-branch.example", channel), group) == \
+            first_contact.message_dedupe(record("Hello", "acme.example", channel), acme), channel
+    other = lead_with(contact("email_generic", "hello@acme.example", page))
+    assert first_contact.message_dedupe(record("Hello", "acme.example", "email"), other) != same
+    # The key and the payload's `to` come from the same contact, chosen by code.
+    payload = first_contact.message_payload(record("Hello", "acme-branch.example", "email"), group)
+    assert payload["to"] == "INFO@Acme.example"
+    with pytest.raises(ValueError, match="no contact"):
+        first_contact.message_dedupe(record("Hello", "acme.example", "email"), None)
+
+
+SHARED = "info@nilegroup.example"
+SHARING_LEADS = [
+    lead("Café Nil", "https://cafenil.example", [contact("email_generic", SHARED, CAFE)]),
+    lead("Nile Beans", "https://www.facebook.com/nilebeans", [
+        contact("email_generic", SHARED.upper(), "https://www.facebook.com/nilebeans")]),
+]
+
+
+def test_two_leads_sharing_one_mailbox_get_one_outbox_row(tmp_path):
+    world = World(tmp_path)
+    world.find_leads(SHARING_LEADS)
+    runner, run = world.run(writer(requested=("email",)), channels=["email"], deliver=True)
+    assert run.status == "waiting_approval", (run.reason, run.error, run.report)
+    (question,) = runner.pending_approvals(run.id)
+    (entry,) = question.payload["items"]  # one message to the shared mailbox is asked about, not two
+    assert entry["dedupe_key"] == f"first_contact:email:{SHARED}"
+    kept = entry["key"]
+    left_out = ({"cafenil.example#email", "facebook.com/nilebeans#email"} - {kept}).pop()
+    outcomes = {o.key: o for o in runner.delivery_outcomes(run.id)}
+    assert outcomes[left_out].status == "left_out"
+    assert outcomes[left_out].reason == "same dedupe key as another record of this run"
+    runner.answer(question.id, "approve", client=CLIENT)
+    run = asyncio.run(runner.resume(run.id))
+    assert run.status == "done", (run.reason, run.error)
+    assert world.sql("SELECT dedupe_key FROM outbox") == [(f"first_contact:email:{SHARED}",)]
+    # A later lead with the same mailbox: its message is left out as already delivered.
+    world.find_leads([lead("Delta Bakery", "https://deltabakery.example", [
+        contact("email_generic", SHARED, "https://deltabakery.example")])])
+    later_runner, later = world.run(writer(requested=("email",)), channels=["email"], deliver=True)
+    assert later.status == "done" and later_runner.pending_approvals(later.id) == []
+    (outcome,) = later_runner.delivery_outcomes(later.id)
+    assert (outcome.key, outcome.status, outcome.reason) == ("deltabakery.example#email", "left_out",
+                                                            "already delivered")
+    assert len(world.sql("SELECT id FROM outbox")) == 1
 
 
 # ---- the save tool --------------------------------------------------------------------------------

@@ -25,9 +25,20 @@ written by code from it).
 
 The first message. A lead's first message on a channel is the `message`
 record with the lead as parent in a run that counts (Goal 2's definition).
-The sequence goes on ONE channel that has one; the tool names it (a
-message in the outbox first, else the first in `channels.MESSAGE_CHANNELS`
-order), and `ExactPerReference` checks that the channel has a first message.
+The sequence goes on ONE channel that has one, and which channels may carry
+it is decided by code in the tool: when any first message to the lead is in
+the outbox (the owner approved it), only a channel whose first message is
+in the outbox; a first message the owner refused was never "sent", so
+there is nothing to follow up on that channel. A lead with no outbox row
+(set `contacted` by hand) may be followed up on the channel of any first
+message that counts. Only a first message on a channel its own run
+requested counts here (a model can save a message on another channel; see
+first_contact). The tool names the channel (a message in the outbox first,
+else the first in `channels.MESSAGE_CHANNELS` order) and returns only the
+first messages on the allowed channels. `ExactPerReference` checks that the
+channel has a first message; it cannot check the outbox rule, because the
+criteria's context carries no outbox state for related records (a
+foundation gap): the tool is the one place it is held.
 
 A lead with no first message (its status set to `contacted` by hand, with
 nothing written by Goal 2): it is left out and listed in the
@@ -58,9 +69,11 @@ saving the same step again replaces it, which is how the agent fixes a step.
 Delivery is a dry run. With `deliver` on, the finished run asks one `send`
 approval per channel; an approved step is written to the outbox, never
 sent. The address is taken by code from the lead (`follow_up_payload`), as
-in Goal 2. The dedupe key `follow_up:<lead key>:<channel>:<step>` makes the
-same step to the same lead on the same channel impossible twice in the
-outbox, from any run. The lead's status is not changed by a delivery.
+in Goal 2. The dedupe key is the address: `follow_up:<channel>:<normalised
+address>:<step>` (`first_contact.address_key`, from the same code-chosen
+contact as the payload's `to`), so the same step to the same address on the
+same channel is impossible twice in the outbox, from any run and any lead.
+The lead's status is not changed by a delivery.
 """
 
 from __future__ import annotations
@@ -287,10 +300,8 @@ def follow_up_payload(record: Record, lead: Mapping[str, Any] | None) -> dict[st
     without one there is nothing to deliver.
     """
     data = record.data
-    contact = channels.fitting_channel(str(data["channel"]), lead) if lead is not None else None
-    if not contact or not str(contact.get("value") or "").strip():
-        raise ValueError(f"the lead has no contact a {data['channel']} message may go to")
-    payload: dict[str, Any] = {"to": str(contact.get("value") or "").strip(), "channel": data["channel"]}
+    payload: dict[str, Any] = {"to": first_contact.delivery_address(str(data["channel"]), lead),
+                               "channel": data["channel"]}
     if data["channel"] == "email":
         payload["subject"] = data["subject"]
     payload["body"] = data["body"]
@@ -299,10 +310,12 @@ def follow_up_payload(record: Record, lead: Mapping[str, Any] | None) -> dict[st
     return payload
 
 
-def follow_up_dedupe(record: Record) -> str:
-    """`follow_up:<lead key>:<channel>:<step>`: one step per lead and channel, across all runs."""
-    data = record.data
-    return f"follow_up:{record.parent_key or data['lead']}:{data['channel']}:{data['step']}"
+def follow_up_dedupe(record: Record, lead: Mapping[str, Any] | None) -> str:
+    """`follow_up:<channel>:<normalised address>:<step>`: one step per address and channel, across all
+    runs and leads. The address is the payload's `to` (first_contact.delivery_address)."""
+    channel = str(record.data["channel"])
+    address = first_contact.address_key(channel, first_contact.delivery_address(channel, lead))
+    return f"follow_up:{channel}:{address}:{record.data['step']}"
 
 
 # ---- limits ------------------------------------------------------------------------------------
@@ -377,8 +390,9 @@ show.
 - Never invent a price, a discount, a figure, a date, a link, a result or a claim about the lead. Use \
 proof only as the profile states it. A missing fact goes into `open_points` as `[NEEDS INPUT: ...]`; \
 never put a placeholder such as [name] or {{date}} in the subject or the body.
-- The closing step says plainly that it is the last message, for example "This is my last message about \
-this." or "هذه آخر رسالة منا بخصوص هذا الموضوع.", and leaves the door open.
+- The closing step leaves the door open and ends with a line of its own that says plainly that it is the \
+last message, for example "This is my last message about this." or "هذه آخر رسالة منا بخصوص هذا الموضوع." \
+(in an e-mail, the line just before the opt-out line).
 - E-mail: a `subject` of at most 70 characters, a body of at most 1500 characters, and a LAST LINE that \
 lets the business opt out, in the output language, for example "If you would rather not hear from us, \
 reply and we will not contact you again." or \

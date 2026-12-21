@@ -371,6 +371,41 @@ def test_opt_out_line_in_the_other_checkable_languages(lang, with_phrase, withou
     assert run(crit, records=[rec("b", {"body": without})], profile={"language": lang}).failing_keys == ("b",)
 
 
+# One (opt-out line, sales sentence that holds common words of an opt-out) per language with phrases.
+OPT_OUT_CASES = {
+    "en": ("If you would rather not hear from us, reply and we will not contact you again.",
+           "If you no longer wish to wait for slow suppliers, we can help."),
+    "ar": ("إذا لم ترغب في تلقي رسائل منا، يكفي أن ترد علينا ولن نتواصل معك مرة أخرى.",
+           "إذا كنت لا ترغب في خسارة عملائك، فنحن هنا لمساعدتك."),
+    "fr": ("Pour ne plus recevoir nos messages, répondez STOP.",
+           "Vous ne voulez plus attendre vos livraisons ?"),
+    "de": ("Wenn Sie keine weiteren Nachrichten erhalten möchten, antworten Sie mit STOP.",
+           "Sie möchten nicht mehr auf Lieferungen warten?"),
+    "es": ("Si no quieres recibir más correos, responde STOP.", "Si no quieres perder clientes, hablemos."),
+    "it": ("Per disiscriverti rispondi STOP a questo messaggio.",
+           "Non vuoi più perdere clienti? Parliamone."),
+    "pt": ("Para cancelar a inscrição, responda STOP.", "Não quer mais perder clientes? Vamos conversar."),
+    "nl": ("Wil je dit niet meer ontvangen? Antwoord STOP.", "Wil je geen klanten meer verliezen?"),
+}
+
+
+@pytest.mark.parametrize("lang", sorted(OPT_OUT_CASES))
+def test_opt_out_line_is_an_instruction_on_the_last_line(lang):
+    assert set(OPT_OUT_CASES) == set(criteria.OPT_OUT_PHRASES)
+    crit = OptOutLine(field="body", language=profile("language"))
+    line, sales = OPT_OUT_CASES[lang]
+    prof = {"language": lang}
+    last = rec("a", {"body": f"{sales}\n{line}\n\n"})  # trailing blank lines do not count
+    assert run(crit, records=[last], profile=prof).status == PASSED
+    # the same opt-out line, but not at the end: not an opt-out line
+    earlier = rec("b", {"body": f"{line}\n{sales}"})
+    assert run(crit, records=[earlier], profile=prof).failing_keys == ("b",)
+    # common words of an opt-out in a sales sentence, on the last line: not one either
+    assert run(crit, records=[rec("c", {"body": sales})], profile=prof).failing_keys == ("c",)
+    assert run(crit, records=[rec("d", {"body": "  \n "})], profile=prof).failing_keys == ("d",)
+    assert run(crit, records=[last], profile={"language": "tr"}).status == NOT_CHECKED
+
+
 def test_within_char_limit_from_channels():
     crit = WithinCharLimit(field="body", part="message")
     assert run(crit, records=[rec("a", {"channel": "whatsapp", "body": "x" * 4096})]).status == PASSED
@@ -710,21 +745,40 @@ def test_parent_status_is_the_stored_status_of_the_selected_parent():
     assert run(crit, records=[rec("z#1", {"lead_status": "contacted"}, "z")], selected=leads).status == FAILED
 
 
-def test_closing_line_by_language_and_not_an_opt_out_line():
-    crit = ClosingLine(field="body", language=profile("language"), when=Where("is_closing", (True,)))
-    last_en = rec("a", {"body": "Dear Acme team,\nThis is my last message about this.", "is_closing": True})
-    earlier = rec("b", {"body": "Hello again.", "is_closing": False})  # not the closing step: not checked
-    assert run(crit, records=[last_en, earlier], profile=EN_PROFILE).status == PASSED
-    optout = rec("c", {"body": "Hello.\nIf you would rather not hear from us, reply and we will not contact "
-                               "you again.", "is_closing": True})
-    assert run(crit, records=[optout], profile=EN_PROFILE).failing_keys == ("c",)
-    # Arabic, with diacritics and another alef form than the phrase list
-    last_ar = rec("d", {"body": "هذهِ آخِر رسالةٍ منّا بخصوص هذا الموضوع.", "is_closing": True})
-    assert run(crit, records=[last_ar], profile=AR_PROFILE).status == PASSED
-    plain_ar = rec("e", {"body": "يسعدنا أن نسمع منكم.", "is_closing": True})
-    assert run(crit, records=[plain_ar], profile=AR_PROFILE).status == FAILED
-    assert run(crit, records=[last_en], profile={"language": "tr"}).status == NOT_CHECKED
+# (closing line, a line that names an earlier message) per language with closing phrases.
+CLOSING_CASES = {
+    "en": ("This is my last message about this.", "In my last message I wrote about our weekly roasts."),
+    "ar": ("هذهِ آخِر رسالةٍ منّا بخصوص هذا الموضوع.", "في آخر رسالة لنا كتبنا عن دروسنا."),
+    "fr": ("C'est mon dernier message à ce sujet.", "Dans mon dernier message, je parlais de nos cafés."),
+    "de": ("Das ist meine letzte Nachricht zu diesem Thema.",
+           "In meiner letzten Nachricht ging es um Kaffee."),
+}
+
+
+@pytest.mark.parametrize("lang", sorted(CLOSING_CASES))
+def test_closing_line_is_the_last_line_before_the_opt_out(lang):
+    assert set(CLOSING_CASES) == set(criteria.CLOSING_PHRASES)
     assert set(criteria.CLOSING_PHRASES) <= set(criteria.OPT_OUT_PHRASES)
+    crit = ClosingLine(field="body", language=profile("language"), when=Where("is_closing", (True,)))
+    closing, earlier_message = CLOSING_CASES[lang]
+    opt_out = OPT_OUT_CASES[lang][0]
+    prof = {"language": lang}
+
+    def body(*lines):
+        return rec("a", {"body": "\n".join(lines), "is_closing": True})
+
+    assert run(crit, records=[body("Hello.", closing)], profile=prof).status == PASSED
+    # an e-mail: the closing line comes just before the opt-out line
+    assert run(crit, records=[body("Hello.", closing, opt_out)], profile=prof).status == PASSED
+    # the phrase earlier in the text is not the closing line
+    assert run(crit, records=[body(closing, "Hello again.", opt_out)], profile=prof).status == FAILED
+    # a line about an earlier message is not a closing line, even at the end
+    assert run(crit, records=[body("Hello.", earlier_message)], profile=prof).status == FAILED
+    # the opt-out line alone is not a closing line
+    assert run(crit, records=[body("Hello.", opt_out)], profile=prof).status == FAILED
+    # not the closing step: not checked
+    assert run(crit, records=[rec("b", {"body": "Hello.", "is_closing": False})], profile=prof).passed
+    assert run(crit, records=[body("Hello.", closing)], profile={"language": "tr"}).status == NOT_CHECKED
 
 
 def test_every_criterion_in_the_library_is_tested():

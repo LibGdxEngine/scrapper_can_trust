@@ -48,12 +48,26 @@ and never delivered (the payload cannot be built).
 Delivery is a dry run. With the input `deliver` on, the finished run asks the
 owner one `send` approval per channel; an approved message is written to the
 outbox (never sent) and its lead becomes `approved_dry_run`. The dedupe key
-`first_contact:<lead key>:<channel>` makes a second first message to the same
-lead on the same channel impossible in the outbox, from any run.
+is the ADDRESS, not the lead: `first_contact:<channel>:<normalised address>`
+(`address_key`), built from the same code-chosen contact as the payload's
+`to`. So a second first message to the same address on the same channel is
+impossible in the outbox, from any run, also when two leads share one
+mailbox or number (a group, a franchise, a directory listing): the second is
+left out as "already delivered", or "same dedupe key as another record of
+this run".
+
+A message saved on a channel the run did not request is not refused when
+it is saved: the generated save tool validates with the item model alone,
+which does not see the run's inputs. It fails ExactPerParent ("not
+expected"), so it is never offered for delivery. It still counts as a
+message on that channel for a later run's `without_message`, because a
+selection lookup returns records without the inputs of the run that made
+them (a foundation gap, not closed here).
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -246,28 +260,49 @@ def wants_delivery(run_inputs: BaseModel) -> bool:
     return bool(getattr(run_inputs, "deliver", False))
 
 
+def delivery_address(channel: str, lead: Mapping[str, Any] | None) -> str:
+    """The address a `channel` message to this lead goes to: the lead's contact the channel map allows
+    (channels.fitting_channel), taken by code, never from the model. Raises ValueError without one, so
+    there is nothing to deliver (the outbox reports the record as not deliverable). Goal 3 uses it too."""
+    contact = channels.fitting_channel(channel, lead) if lead is not None else None
+    value = str(contact.get("value") or "").strip() if contact else ""
+    if not value:
+        raise ValueError(f"the lead has no contact a {channel} message may go to")
+    return value
+
+
+def address_key(channel: str, address: str) -> str:
+    """One spelling per address, for a dedupe key: an e-mail in lower case; a WhatsApp number as its
+    digits (from a number or a wa.me / api.whatsapp.com link, no + or 00), as channels.py reads it; a
+    LinkedIn page as its lead key (host without www. or a mobile label, the page's path)."""
+    if channel == "email":
+        return address.strip().casefold()
+    if channel == "whatsapp":
+        return re.sub(r"\D", "", channels._whatsapp_number(address)).removeprefix("00")
+    try:
+        return channels.lead_key(address, None, None)
+    except ValueError:
+        return address.strip().casefold()
+
+
 def message_payload(record: Record, lead: Mapping[str, Any] | None) -> dict[str, Any]:
     """What would go out: the address, the channel, the subject (e-mail only) and the body.
 
-    `lead` is the parent lead's data. The address is the lead's contact that
-    the channel map allows for the message's channel, taken here by code,
-    never from the model; without one there is nothing to deliver (the
-    outbox reports the record as not deliverable).
+    `lead` is the parent lead's data; the address is `delivery_address`.
     """
     data = record.data
-    contact = channels.fitting_channel(str(data["channel"]), lead) if lead is not None else None
-    if not contact or not str(contact.get("value") or "").strip():
-        raise ValueError(f"the lead has no contact a {data['channel']} message may go to")
-    payload: dict[str, Any] = {"to": str(contact.get("value") or "").strip(), "channel": data["channel"]}
+    payload: dict[str, Any] = {"to": delivery_address(str(data["channel"]), lead), "channel": data["channel"]}
     if data["channel"] == "email":
         payload["subject"] = data["subject"]
     payload["body"] = data["body"]
     return payload
 
 
-def message_dedupe(record: Record) -> str:
-    """`first_contact:<lead key>:<channel>`: one first message per lead and channel, across all runs."""
-    return f"first_contact:{record.parent_key or record.data['lead']}:{record.data['channel']}"
+def message_dedupe(record: Record, lead: Mapping[str, Any] | None) -> str:
+    """`first_contact:<channel>:<normalised address>`: one first message per address and channel, across
+    all runs and leads (two leads that share a mailbox get one). The address is the payload's `to`."""
+    channel = str(record.data["channel"])
+    return f"first_contact:{channel}:{address_key(channel, delivery_address(channel, lead))}"
 
 
 # ---- limits ------------------------------------------------------------------------------------
