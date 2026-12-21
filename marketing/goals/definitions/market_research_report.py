@@ -1,6 +1,6 @@
 """Spec-only goal: market research report (plan, M14).
 
-Today the `research` agent (marketing/agents/research) does this in a chat:
+Today the `research` agent (marketing/agents/market_research) does this in a chat:
 audience, competitor and keyword researchers write Markdown files and a brief.
 As a goal it would save each finding as one record with its source, so the
 run is resumable, checked in code (every claim has a source or [UNVERIFIED])
@@ -136,7 +136,7 @@ SPEC = GoalSpec(
     todo=(
         "1. Write the prompts (the lead prompt above is only a statement of the job): one lead plus "
         "three researcher subagents (audience, competitors, keywords) re-using the wording of "
-        "marketing/agents/research/prompts.py, with the save_research_finding tool the runner "
+        "marketing/agents/market_research/prompts.py, with the save_research_finding tool the runner "
         "generates, and test them against a model with tests/cases/goals.yaml. 2. Decide whether "
         "the existing research agent stays for chat use; this goal must not replace it until its "
         "output is as good. 3. Settle the product question of the final brief: today brief.md is a "
