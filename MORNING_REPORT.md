@@ -46,7 +46,7 @@ Branch `feat/goals-platform`, from `main` at 5572266. Nothing was pushed, merged
 - **Approvals are run states in the database**, so a restart loses nothing and an approval is matched to its question by id.
 - **The owner approves the exact text and address.** Each item in an approval carries a hash; if the message or the lead's contact changes after the question, that item is not delivered and must be asked again.
 - **A lead marked `do_not_contact` gets nothing**, even if its message was already approved.
-- **Money is reserved before each call.** A model or paid tool call that would pass the budget is not made; the run pauses and asks. One goal run can never spend more than `MARKETING_GOAL_MAX_BUDGET_USD` (default $10), approvals included.
+- **Money is reserved before each call.** A model or paid tool call that would pass the budget is not made; the run pauses and asks. One goal run is capped at `MARKETING_GOAL_MAX_BUDGET_USD` (default $10), approvals included; the cases where the count is not exact are in "What you must know", point 3.
 - **Images are off by default.** When on, the owner is asked before anything is spent and shown the provider, model, price and the most the images can cost; the tool refuses if the provider, model or price later differs from what was approved.
 - **Web text is treated as data.** Search results and pages reach a goal's agent inside a fence it cannot close.
 - **`find_leads` uses Tavily search by default** (`LEADS_SOURCE=tavily`), because that key exists. `LEADS_SOURCE=treg` uses Google Maps listings through treg and needs `TREG_TOKEN`.
@@ -108,9 +108,9 @@ Models are chosen by role: `GOAL_MODEL` (default `anthropic:claude-sonnet-5-5`),
 
 ## Estimated cost per run
 
-These are estimates, not measurements: the number of model calls comes from the end-to-end tests (scripted model), the tokens per call are assumed, and the price is the default model's ($2 per million input tokens, $10 per million output). A real run can differ by a wide margin. Each run stops and asks at its budget.
+These are estimates, not measurements. The number of model calls per lead or post is an assumption for a real model (it reads more pages and retries more than the scripted model in the tests), the tokens per call are assumed too, and the price is the default model's ($2 per million input tokens, $10 per million output; Tavily at $0.008 a credit). The arithmetic for each goal is in the comment above its limits in `marketing/goals/definitions/<goal>.py`. The third column shows what the scripted end-to-end test made, for comparison; it is a floor, not a forecast. A real run can differ by a wide margin. Each run stops and asks at its budget.
 
-| Goal | Example run | Model calls in the test | Estimate | Budget before it asks |
+| Goal | Example run | Calls made by the scripted test | Estimate | Budget before it asks |
 |---|---|---|---|---|
 | Find leads | 10 leads | 6 calls and 5 tool calls for 3 leads; about 3.2 calls per lead | about $1.70, Tavily included | $3.00 |
 | First-contact messages | 10 leads, 2 channels | 6 calls for 3 leads (4 messages) | $0.77 (English) to $1.05 (Arabic) | $1.50 |
@@ -127,6 +127,11 @@ Arabic costs more because Arabic text takes more tokens.
 2. **"Resumable" means continuing from stored records.** After a pause or a restart the agent is told what is already saved and what is still missing, and goes on; it does not resume mid-thought. A goal cannot stop to ask a free question in the middle of a run: it can only pause at its defined approval points and at the budget.
 3. **Where the spending limit is not exact.** If the process dies while a paid call is in flight, that call's cost is not recorded. A call that fails or is cancelled after it may have been sent is charged its estimate, which can be more than the provider billed. Calls made by the framework to shorten a long conversation are costed and budget-checked but not counted as steps. Token counts before a call are estimated, not measured. If an image provider charges more than its stated price, one image can cost more than the owner was shown before the run stops making images.
 4. **Before sending is made live, check:** the consent and anti-spam rules of each country you write to (cold e-mail and WhatsApp messages to businesses are regulated differently in the EU, the UK, the Gulf and Egypt); WhatsApp's business messaging terms (first contact generally needs an approved template and opt-in) and LinkedIn's terms on automated messages; and how long lead records are kept and how a business can ask to be removed (`run.py leads --delete KEY` removes one and stops it being collected again).
+
+5. **Where the data lives.** Leads, runs, approvals and the outbox are in the SQLite file `MARKETING_WEB_DB` (default `web.db`), shared by the terminal and the web app. Deleting that file loses them; back it up like any database. It uses SQLite's WAL mode, which needs a local disk: do not put it on a network share. The web app must run with one worker.
+6. **One unfinished run per client and goal.** A second start of the same goal is refused until the first is finished or stopped (`run.py goal --client acme --stop 7`).
+7. **Changing a goal's definition ends its unfinished runs as `stale`.** Their records were made under other rules; the saved records stay, and a new run starts clean.
+8. **The lead rules are strict on purpose, and that lowers the yield** where small businesses use free-mail addresses (common in Egypt and the Gulf). A Gmail-style address is kept only when the mailbox is clearly the business; for a business with an Arabic name that means the mailbox must match its website's domain name, otherwise the agent has to store a phone, WhatsApp, page or form instead. The tests use a scripted model, so there is no measured refusal rate to report; a real `find_leads` run shows it as fewer leads than asked for (the run then ends `not_done` and its report names the count that was not met). If too many good leads are refused, the rule to loosen is the free-mail check in `marketing/goals/channels.py` (`_check_email` and `_is_business_mailbox`).
 
 ## Limits the reviews found that code does not close
 
@@ -151,7 +156,7 @@ All checks passed!
 Success: no issues found in 47 source files
 ```
 
-The baseline on `main` before this work was 334 passed. The 17 warnings are deprecation warnings from a dependency, present before this work.
+The baseline on `main` before this work was 334 passed. The 17 warnings are deprecation warnings raised inside a dependency.
 
 - Each of the five goals has an end-to-end test with a scripted model and mocked providers that asserts the output schema and the "done" criteria, in English and Arabic: `tests/test_goal_find_leads.py`, `test_goal_first_contact.py`, `test_goal_follow_up.py`, `test_goal_content_plan.py`, `test_goal_post_copy.py`.
 - Every milestone was checked by an independent reviewer that did not build it. One was rejected (post copy and images: an approval for images could be spent on a different provider than the one shown), fixed, and approved by the same reviewer. The other reviews approved with items to fix; what was fixed and what was left is in DECISIONS.md, "Reviews of M7 to M14 and the fixes".
