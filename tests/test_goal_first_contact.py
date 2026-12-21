@@ -14,6 +14,8 @@ The model is a scripted fake (tests/goal_toys.py) answering on the goal's
 import asyncio
 import csv
 import io
+import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,7 @@ from goal_toys import (
 from marketing.core import profile as profile_module
 from marketing.core.store import Store
 from marketing.core.workspace import Workspace
-from marketing.goals import channels
+from marketing.goals import channels, gate
 from marketing.goals.criteria import Record
 from marketing.goals.definitions import find_leads, first_contact
 from marketing.goals.items import SaveContext, StartRefused, make_save_tool, resolve_selection
@@ -348,9 +350,14 @@ def test_ac2_end_to_end_on_goal_1_stored_leads_is_done_with_every_criterion(tmp_
             assert len(message_.subject) <= 70 and "will not contact you again" in message_.body
         else:
             assert message_.subject == ""
-    # The lead with no fitting channel is listed as no_channel, and gets nothing.
+    # The lead with no fitting channel is set aside in code before any model call, listed with the
+    # reason in the output, the report and a step row, and the run is still done.
     assert f"no_channel: {NO_CHANNEL}" in detail_of(run, "ExactPerParent")
     assert NO_CHANNEL not in {item.parent_key for item in items}
+    assert run.output["skipped"] == run.report["skipped"] == [{"key": NO_CHANNEL, "reason": "no_channel"}]
+    assert [s.summary for s in runner.steps(run.id) if s.kind == "record" and s.name == NO_CHANNEL] == [
+        "skipped: no_channel"]
+    assert not any(NO_CHANNEL in text for text in world.models.scripts["writer"].texts())
     assert run.output["selected"] == KEYS_EN
 
     # No delivery asked: `deliver` is off by default.
@@ -362,9 +369,9 @@ def test_ac2_end_to_end_on_goal_1_stored_leads_is_done_with_every_criterion(tmp_
     assert [row["key"] for row in rows] == EXPECTED_EN and "to" not in rows[0]
 
     # What the run did, for the cost estimate: 2 model calls per reachable lead (save both, reply),
-    # 1 for the lead with no fitting channel; 4 save calls.
+    # none for the lead with no fitting channel; 4 save calls.
     steps = runner.steps(run.id)
-    assert run.steps == 7 and sum(1 for s in steps if s.kind == "model") == 7 == writer_calls(world)
+    assert run.steps == 6 and sum(1 for s in steps if s.kind == "model") == 6 == writer_calls(world)
     assert sum(1 for s in steps if s.kind == "tool" and s.name == "save_message") == 4
     ((cost, total),) = world.sql("SELECT r.cost_usd, (SELECT COALESCE(SUM(cost_usd), 0) FROM goal_steps "
                                  "WHERE run_id = r.id) FROM goal_runs r WHERE r.id = ?", run.id)
@@ -490,8 +497,8 @@ def test_an_under_delivering_agent_ends_not_done_naming_exact_per_parent(tmp_pat
     assert criteria_of(run)["ExactPerParent"] == "failed"
     assert run.report["unmet"][0].startswith("ExactPerParent")
     # Each of the three reachable leads is tried three times (once and two retries); the lead with no
-    # fitting channel once: the bound on model calls of a map run that never delivers.
-    assert writer_calls(world) == 3 * 3 + 1 and run.report["records"] == 0
+    # fitting channel not at all: the bound on model calls of a map run that never delivers.
+    assert writer_calls(world) == 3 * 3 and run.report["records"] == 0
 
 
 # ---- AC3 and AC4: delivery, partial approval, a second run --------------------------------------------
@@ -573,14 +580,74 @@ def test_ac4_after_a_partial_approval_the_run_is_done_does_not_park_again_and_a_
 
 
 def test_a_lead_with_no_fitting_channel_is_selected_again_by_a_later_run(tmp_path):
-    """It still has no message, so it is listed as no_channel again (and costs one model call)."""
+    """It still has no message, so it is listed as no_channel again, and costs no model call."""
     world = World(tmp_path)
     world.find_leads(LEADS_EN)
     world.run()
     runner, run = world.run()
     assert selected_keys(runner, run.id) == [NO_CHANNEL]
     assert run.status == "done" and f"no_channel: {NO_CHANNEL}" in detail_of(run, "ExactPerParent")
-    assert writer_calls(world) == 1
+    assert run.output["skipped"] == [{"key": NO_CHANNEL, "reason": "no_channel"}]
+    assert writer_calls(world) == 0 and run.steps == 0
+
+
+def test_skip_is_built_from_the_same_rule_as_the_done_check():
+    """select.skip and ExactPerParent's `fits` agree for every lead and channel set."""
+    assert SPEC.select is not None and SPEC.select.skip is first_contact.no_fitting_channel
+    (exact,) = [criterion for criterion in SPEC.done if criterion.name == "ExactPerParent"]
+    assert exact.fits is first_contact.lead_reachable and exact.exclusion_reason == "no_channel"
+    for data in LEADS_EN:
+        lead_record = Record(key=data["website"], kind="lead", data=data)
+        for requested in (["email"], ["whatsapp"], ["linkedin"], CHANNELS, list(channels.MESSAGE_CHANNELS)):
+            inputs = SPEC.inputs.model_validate({"channels": requested, "ask": ASK})
+            reachable = any(first_contact.lead_reachable(lead_record, ch) for ch in requested)
+            expected = "" if reachable else "no_channel"
+            assert first_contact.no_fitting_channel(lead_record, inputs) == expected
+
+
+def test_each_record_message_carries_the_requested_channels_and_the_ask(tmp_path):
+    world = World(tmp_path)
+    world.find_leads(LEADS_EN[:1])
+    _runner, run = world.run(writer(requested=("email",)), channels=["email"],
+                             ask="reply to get our price list")
+    assert run.status == "done", run.report
+    text = last_human(world.models.scripts["writer"].calls[0])
+    match = re.search(r"<inputs>\n(.*?)\n</inputs>", text, re.S)
+    assert match is not None, text
+    given = json.loads(match.group(1))
+    assert given["channels"] == ["email"] and given["ask"] == "reply to get our price list"
+    # the prompt names the same block and fields
+    assert "`<inputs>` block: `channels`" in SPEC.lead_prompt and "`ask`" in SPEC.lead_prompt
+    assert text.index("<inputs>") < text.index("<record>")
+
+
+def test_a_lead_closed_between_the_question_and_the_answer_gets_nothing_and_is_not_redelivered(tmp_path):
+    world = World(tmp_path)
+    world.find_leads([LEADS_EN[0], LEADS_EN[3]])  # Café Nil (e-mail, WhatsApp), Delta Bakery (WhatsApp)
+    runner, run = world.run(deliver=True)
+    pending = {approval.point: approval for approval in runner.pending_approvals(run.id)}
+    assert [entry["key"] for entry in pending["whatsapp"].payload["items"]] == [
+        "cafenil.example#whatsapp", "deltabakery.example#whatsapp"]
+    leads = {item.item_key: item for item in world.store.list_items(client=CLIENT, kind="lead")}
+    # The owner marks Delta Bakery do_not_contact after the question, then approves everything.
+    world.store.set_item_status(leads["deltabakery.example"].id, "do_not_contact")
+    for approval in pending.values():
+        runner.answer(approval.id, "approve", client=CLIENT)
+    run = asyncio.run(runner.resume(run.id))
+
+    assert run.status == "done", (run.reason, run.error)
+    assert sorted(row.dedupe_key for row in runner.outbox(run.id)) == [
+        "first_contact:cafenil.example:email", "first_contact:cafenil.example:whatsapp"]
+    statuses = {item.item_key: item.status for item in world.store.list_items(client=CLIENT, kind="lead")}
+    assert statuses == {"cafenil.example": "approved_dry_run", "deltabakery.example": "do_not_contact"}
+    # Nothing is offered again: the only undelivered message is to the closed lead.
+    assert not runner.redeliverable(run.id, client=CLIENT).possible
+    with pytest.raises(gate.DeliveryRefused):
+        runner.redeliver(run.id, client=CLIENT)
+    assert runner.pending_approvals(run.id) == []
+    # Reopened by the owner, the same message is offered again (so it was the status that held it back).
+    world.store.set_item_status(leads["deltabakery.example"].id, "new")
+    assert runner.redeliverable(run.id, client=CLIENT).keys == ("deltabakery.example#whatsapp",)
 
 
 def test_the_same_first_message_to_the_same_lead_on_the_same_channel_has_one_dedupe_key():

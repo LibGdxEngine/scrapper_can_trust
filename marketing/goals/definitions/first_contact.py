@@ -15,6 +15,9 @@ stale, stopped or failed, or such a record reached the outbox (the rule of
 or `replied` is never selected, nor a deleted one. A lead that has no
 contact for any requested channel is still selected: the run lists it as
 `no_channel` (in the ExactPerParent result) and writes nothing for it.
+`select.skip` (`no_fitting_channel`) sets such a lead aside in code before any
+model call, with a `skipped: no_channel` step row, and the run lists it in
+`output["skipped"]`; it costs nothing, in this run and in every later one.
 
 The message record (run scope; M11 reads these names):
 
@@ -153,6 +156,14 @@ def lead_reachable(lead: Record, channel: str) -> bool:
     return channels.fitting_channel(channel, lead.data) is not None
 
 
+def no_fitting_channel(lead: Record, run_inputs: BaseModel) -> str:
+    """Select.skip: "no_channel" for a lead that no requested channel can reach, so it costs no model
+    call; built from `lead_reachable`, like ExactPerParent's `fits`, so what is skipped and what the
+    done check expects cannot disagree."""
+    requested = getattr(run_inputs, "channels", ()) or ()
+    return "" if any(lead_reachable(lead, channel) for channel in requested) else "no_channel"
+
+
 # ---- the message record ----------------------------------------------------------------------
 
 
@@ -266,9 +277,9 @@ def message_dedupe(record: Record) -> str:
 # Per lead: 1 call that saves the messages (often both in one reply; counted
 # as 2 to be safe), 1 final reply, and for about one lead in four a fix after
 # a failed check (2 more calls): about 3.5 calls. A lead with no fitting
-# channel still costs 1 call (the runner invokes the agent once per selected
-# lead). 10 leads: about 35 model calls; the worst case (two retries for
-# every lead, runner.MAP_RETRIES) is 10 x 3 x 3 = 90. A selection of 50 leads
+# channel costs no call (select.skip sets it aside in code). 10 leads: about
+# 35 model calls; the worst case (two retries for every lead,
+# runner.MAP_RETRIES) is 10 x 3 x 3 = 90. A selection of 50 leads
 # is about 175 calls; max_steps 200 finishes it with room for refusals.
 #
 # Money on the writer role (GOAL_MODEL_WRITER, else GOAL_MODEL, default
@@ -373,7 +384,8 @@ SPEC = GoalSpec(
     tools=(),
     requires=LEAD_GOAL,
     select=Select(goal=LEAD_GOAL, kind=LEAD_KIND, exclude_status=EXCLUDED_LEAD_STATUSES,
-                  predicate=without_message, run_input="leads_run", keys_input="lead_keys"),
+                  predicate=without_message, skip=no_fitting_channel, run_input="leads_run",
+                  keys_input="lead_keys"),
     approval_points=(Deliver(kind="send", channel_field="channel", payload=message_payload,
                              dedupe_key=message_dedupe, condition=wants_delivery,
                              parent_status="approved_dry_run"),),
