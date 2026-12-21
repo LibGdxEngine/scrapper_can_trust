@@ -143,11 +143,11 @@ Arabic costs more because Arabic text takes more tokens.
 
 ## Verification
 
-Run on commit `cd6e223`, the last commit that changes code (later commits only add this report and log entries). Windows, Python 3.15, offline: the test suite blocks every non-local network connection.
+Run on commit `99100a3`, the last commit that changes code (later commits only change this report and the logs). Windows, Python 3.15, offline: the test suite blocks every non-local network connection.
 
 ```
 > .venv\Scripts\python.exe -m pytest tests -q
-1712 passed, 17 warnings in 714.91s (0:11:54)
+1711 passed, 17 warnings in 725.76s (0:12:05)
 
 > .venv\Scripts\python.exe -m ruff check .
 All checks passed!

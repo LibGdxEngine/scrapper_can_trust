@@ -27,17 +27,26 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 - **Language detection widened** (2026-12-20). Nine checkable languages. Commit fb1562f. `LanguageMatches` per field and criterion labels: 5906c0d.
 - **Independent review of M0 to M4** (2026-12-20). All five approved. M3 and M4 were first rejected and fixed (commits 456ce7e, 749fc39, eca8122); M2's cost findings were fixed in 23e132b. Details in DECISIONS.md, "Review fixes after M1 to M4".
 
+- **M15 Close** (2026-12-21). MORNING_REPORT.md, the guide, the decision log and this log are current; `tests/cases/goals.yaml` is written and was not run. Reviewed and approved (report corrections in the commit after the review). Cleanup pass: six pieces of code that only tests used were removed (commit 99100a3).
+
 ## In progress
 
-- M15 Close: the last foundation fix from the reviews (done criteria can see which related records were delivered, so a follow-up on a channel the owner refused is never offered), the final whole-suite verification, MORNING_REPORT.md.
+Nothing. All sixteen milestones (M0 to M15) are done and each was approved by an independent reviewer.
 
 ## Next
 
-- Final review of M15, cleanup pass, final verification. No push, no pull request, no deploy.
+For the owner, in this order: read MORNING_REPORT.md; run each goal once on a small input with a real model and read the output; set `TREG_TOKEN` / `OPENROUTER_API_KEY` if those providers are wanted and confirm the adapters (BLOCKERS.md B1, B2); decide whether to merge the branch. Nothing was pushed.
+
+Deferred, with the reason:
+
+- **Live sending**: forbidden in this phase by the operating rules; approved messages go to the dry-run outbox only.
+- **Live confirmation of the OpenRouter and treg adapters**: no key in `.env` (B2).
+- **The nine specification-only goals**: scope C of the plan was definitions only.
+- **A record of which URLs the tools returned** (so an invented contact or source can be refused): named by the reviews as the first thing to build before live sending; not in this phase's scope.
 
 ## Checks last run
 
-- Final tree (commit cd6e223, 2026-12-21): `pytest tests -q` 1712 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 47 source files".
+- Final tree (commit 99100a3, 2026-12-21): `pytest tests -q` 1711 passed (one test of removed code went with it); `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 47 source files".
 - Baseline on `main` (2026-12-20): `pytest tests -q` 334 passed.
 - After M6 to M14 (commit ae28969, 2026-12-21): `omc ralph verify` exit 0 ("clean vs baseline": the whole suite, `ruff check .` and `mypy`). The last whole-suite count on this tree, from the follow-up goal's builder: 1496 passed; `mypy`: no issues in 47 source files.
 - After M5 (commit cbba8f3): `pytest tests -q` 930 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 23 source files"; `omc ralph verify` exit 0.
