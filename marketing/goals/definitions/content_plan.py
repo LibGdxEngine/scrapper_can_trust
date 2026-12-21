@@ -78,6 +78,16 @@ MIN_PILLARS = 3          # plan, M12 "Done": at least three pillars ...
 MAX_PILLAR_SHARE = 0.5   # ... and none above half
 _MONTH = re.compile(r"(\d{4})-(\d{2})")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# Shortest acceptable texts of a plan item, in characters (see PlanItem).
+MIN_TOPIC = 8         # and at least two words ("Cold brew" is 9): a one-word topic says nothing to plan from
+MIN_HOOK = 20         # an opening line, not a word
+MIN_CTA = 8           # "Shop now", "اطلب الآن"
+MIN_VISUAL = 15
+
+
+def today() -> dt.date:
+    """Today's date. A module function so tests can freeze it (monkeypatch content_plan.today)."""
+    return dt.date.today()
 
 
 # ---- inputs (also the web form) ----------------------------------------------------------
@@ -88,8 +98,18 @@ class ContentPlanInputs(BaseModel):
 
     A month that has already ended is refused: a plan for it can no longer
     be posted, and a typo in the year is the likelier cause. The current
-    month is allowed (a plan for its remaining days is still useful), and
-    so is any later month. Because the runner validates the stored inputs
+    month is allowed, and so is any later month.
+
+    A plan always covers the WHOLE month, days already past included, and
+    the form says so. Chosen over "posts from today on, counted from the
+    remaining days" because that rule would need a count criterion that
+    knows the date the run started (MinItemsForMonth and
+    expected_post_count count whole months), a first_day that moves with
+    the day a run is continued, and a DatesInMonth that is not today-aware:
+    three rules that must agree and could drift. The whole-month rule is
+    one rule the code already checks; an owner planning late in a month
+    can ignore the past days' posts or choose the next month. "Today" is
+    read through `today()`, which the tests freeze. Because the runner validates the stored inputs
     again on every continuation, a run parked until after its month ended
     is refused then too, which is right for the same reason.
 
@@ -102,7 +122,8 @@ class ContentPlanInputs(BaseModel):
     month: str = Field(
         title="Month",
         description="The month to plan, written as year-month, e.g. 2027-03 for March 2027. This month or a "
-                    "later one.")
+                    "later one. The plan always covers the whole month: for this month it includes days that "
+                    "have already passed.")
     channels: list[str] = Field(
         min_length=1, max_length=len(channels.POST_CHANNELS), title="Channels",
         description="Where you post: one or more of " + ", ".join(channels.POST_CHANNELS) + ".",
@@ -125,8 +146,8 @@ class ContentPlanInputs(BaseModel):
         if not match or not 1 <= int(match.group(2)) <= 12:
             raise ValueError(f"{value!r} is not a month; write it as year-month, e.g. 2027-03")
         year, month = int(match.group(1)), int(match.group(2))
-        today = dt.date.today()
-        if (year, month) < (today.year, today.month):
+        now = today()
+        if (year, month) < (now.year, now.month):
             raise ValueError(f"{year:04d}-{month:02d} has already ended; plan this month or a later one")
         return f"{year:04d}-{month:02d}"
 
@@ -177,13 +198,23 @@ class PlanItem(BaseModel):
         json_schema_extra={"enum": list(channels.ALL_POST_FORMATS)})
     pillar: str = Field(min_length=1, max_length=80,
                         description="The content pillar this post belongs to (one of the plan's pillars).")
-    topic: str = Field(min_length=1, max_length=200, description="What the post is about, in one line.")
-    hook: str = Field(min_length=1, max_length=500,
-                      description="The opening line a customer reads first, in the profile's language.")
-    call_to_action: str = Field(min_length=1, max_length=200,
-                                description="What the reader should do next, in the profile's language.")
-    visual_idea: str = Field(min_length=1, max_length=600,
-                             description="What the image or video shows, for the designer or Goal 5.")
+    # Minimum lengths, in characters, so a two-letter hook or a one-word
+    # topic is refused instead of passing every check (RequiredFields only
+    # sees "non-empty", and a text too short to judge is not a language
+    # failure). They are set low enough for Arabic, whose words are short:
+    # "اطلب الآن" (order now) is 9 characters, "Shop now" 8.
+    topic: str = Field(min_length=MIN_TOPIC, max_length=200,
+                       description=f"What the post is about, in one line: at least {MIN_TOPIC} characters "
+                                   "and two words.")
+    hook: str = Field(min_length=MIN_HOOK, max_length=500,
+                      description=f"The opening line a customer reads first, in the profile's language: at "
+                                  f"least {MIN_HOOK} characters.")
+    call_to_action: str = Field(min_length=MIN_CTA, max_length=200,
+                                description=f"What the reader should do next, in the profile's language: at "
+                                            f"least {MIN_CTA} characters.")
+    visual_idea: str = Field(min_length=MIN_VISUAL, max_length=600,
+                             description=f"What the image or video shows, for the designer or Goal 5: at "
+                                         f"least {MIN_VISUAL} characters.")
     occasion: str = Field("", max_length=200,
                           description="The dated occasion the post is tied to, or empty when none.")
     occasion_source: str = Field(
@@ -212,6 +243,8 @@ class PlanItem(BaseModel):
         elif self.format not in channels.post_formats(self.channel):
             problems.append(f"format {self.format!r} is not one {self.channel} takes; use one of "
                             + ", ".join(channels.post_formats(self.channel)))
+        if len(self.topic.split()) < 2:
+            problems.append(f"topic {self.topic!r} is one word; say what the post is about in a few words")
         if self.occasion:
             if not (is_http_url(self.occasion_source) or UNVERIFIED in self.occasion_source):
                 problems.append(f"the occasion {self.occasion!r} needs occasion_source: the http(s) URL of a "
@@ -351,6 +384,8 @@ confirm the date.
 - Religious and lunar-calendar dates (Ramadan, Eid al-Fitr, Eid al-Adha, the Islamic New Year, the Prophet's \
 Birthday, Easter, Diwali, Lunar New Year and the like) move every year and differ by country. NEVER state \
 them from memory: a source as above, or `{UNVERIFIED}`.
+- Never write an occasion's date into the `topic`, `hook` or `call_to_action` unless that occasion has a \
+source URL in `occasion_source`.
 
 ## Rules
 
