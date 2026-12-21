@@ -101,8 +101,6 @@ _HASHTAG = re.compile(r"#[^\s#]+")
 # spam on every one of these channels, and X counts each one against 280.
 MAX_HASHTAGS: dict[str, int] = {"instagram": 10, "tiktok": 5, "facebook": 3, "linkedin": 3, "x": 2}
 
-IMAGE_FIELDS = ("image_path", "image_request", "image_model", "image_cost_usd", "image_status")
-
 
 # ---- inputs (also the web form) ----------------------------------------------------------
 

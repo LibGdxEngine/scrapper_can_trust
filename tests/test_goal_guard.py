@@ -35,10 +35,10 @@ from marketing.goals.ledger import (
     RunLedger,
     StepWriter,
     admitted_call,
+    claim_admission,
     estimate_model_usd,
     scrub,
     step_args,
-    take_admission,
 )
 from marketing.goals.spec import Select, spec_hash
 from marketing.providers.prices import ModelPrice
@@ -233,7 +233,7 @@ def test_admission_is_seen_by_the_tracker_in_sync_and_async_calls_and_is_used_on
 
     asyncio.run(acall())
     assert [row.counted for row in b.rows()] == [True, True, False]
-    assert take_admission() is False  # nothing leaks out of the block
+    assert claim_admission() is None  # nothing leaks out of the block
 
 
 def test_tracker_refuses_an_unadmitted_call_to_a_model_without_a_price(bench):

@@ -383,20 +383,6 @@ def test_list_runs_and_restart_marking(st):
     assert st.mark_running_as_interrupted() == []
 
 
-def test_web_limits(st):
-    start = time.time() - 1
-    a = new_run(st)
-    new_run(st, goal="write_messages")
-    b = new_run(st, client="beta")
-    st.add_step(a.id, "lead", "model", "m", "", cost_usd=0.25)
-    st.add_step(b.id, "lead", "model", "m", "", cost_usd=0.5)
-    assert st.goal_runs_since("acme", start) == 2
-    assert st.goal_runs_since("beta", start) == 1
-    assert st.goal_runs_since("acme", time.time() + 60) == 0
-    assert st.goal_spend_since(start) == pytest.approx(0.75)
-    assert st.goal_spend_since(time.time() + 60) == 0
-
-
 # ---- steps ----------------------------------------------------------------------------
 
 def test_steps_keep_the_run_totals(st):
@@ -553,16 +539,15 @@ def test_approvals_have_a_per_run_sequence_and_are_decided_once(st):
     a2 = st.create_approval(run.id, "send", "", {"items": {"cafe.example": "hash"}})
     b1 = st.create_approval(other.id, "point", "confirm_count", {"count": 20})
     assert (a1.seq, a2.seq, b1.seq) == (1, 2, 1) and a1.status == "pending"
-    assert st.pending_approval(run.id) == a1
     assert st.pending_approvals(run.id) == [a1, a2]
     assert st.decide(a1.id, True, "approve")
     assert not st.decide(a1.id, False, "no")  # the first answer stands
     decided = st.get_approval(a1.id)
     assert decided.status == "approved" and decided.reply == "approve" and decided.decided_at is not None
-    assert st.pending_approval(run.id) == a2
+    assert st.pending_approvals(run.id) == [a2]
     assert st.decide(a2.id, True, "approve cafe.example", {"keys": ["cafe.example"]})
     assert st.get_approval(a2.id).decision == {"keys": ["cafe.example"]}
-    assert st.pending_approval(run.id) is None
+    assert st.pending_approvals(run.id) == []
     assert st.decide(b1.id, False, "لا")
     assert st.get_approval(b1.id).status == "refused"
     assert [a.seq for a in st.list_approvals(run.id)] == [1, 2]

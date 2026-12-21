@@ -423,14 +423,6 @@ class ExactPerParent(Criterion):
         return self._result(status, "; ".join(detail) or f"{len(expected)} expected group(s) complete",
                             [*extra, *(k for k, _ in wrong)])
 
-    def excluded_parents(self, ctx: CheckContext) -> list[str]:
-        """Keys of selected parents with no fitting channel (the `no_channel` list)."""
-        if self.channels is None or self.fits is None:
-            return []
-        channels_ = list(resolve(self.channels, ctx))
-        fits = self.fits
-        return [p.key for p in ctx.selected if not any(fits(p, ch) for ch in channels_)]
-
 
 @dataclass(frozen=True, kw_only=True)
 class ExactPerReference(Criterion):

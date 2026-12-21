@@ -645,19 +645,6 @@ class Store:
                               "WHERE status IN ('queued', 'running') RETURNING id", (time.time(),)).fetchall()
         return sorted(row[0] for row in rows)
 
-    def goal_runs_since(self, client: str, since: float) -> int:
-        with self._read() as db:
-            row = db.execute("SELECT COUNT(*) FROM goal_runs WHERE client = ? AND created_at >= ?",
-                             (client, since)).fetchone()
-        return int(row[0])
-
-    def goal_spend_since(self, since: float) -> float:
-        """Recorded cost of every client's goal runs created since `since`."""
-        with self._read() as db:
-            row = db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM goal_runs WHERE created_at >= ?",
-                             (since,)).fetchone()
-        return float(row[0])
-
     # ---- steps ----------------------------------------------------------------
 
     def add_step(self, run_id: int, agent: str, kind: str, name: str, summary: str, *,
@@ -882,11 +869,6 @@ class Store:
     def pending_approvals(self, run_id: int) -> list[Approval]:
         """The run's undecided approvals, oldest first (a deliver phase may ask one per channel)."""
         return [a for a in self.list_approvals(run_id) if a.status == "pending"]
-
-    def pending_approval(self, run_id: int) -> Approval | None:
-        """The run's oldest undecided approval, or None."""
-        pending = self.pending_approvals(run_id)
-        return pending[0] if pending else None
 
     def list_approvals(self, run_id: int) -> list[Approval]:
         with self._read() as db:

@@ -254,11 +254,6 @@ def claim_admission() -> Admission | None:
     return admission
 
 
-def take_admission() -> bool:
-    """True once for a model call started inside `admitted_call()`; False for any other call."""
-    return claim_admission() is not None
-
-
 def request_not_sent(error: BaseException | None) -> bool:
     """True when `error` proves the paid request never left this process.
 

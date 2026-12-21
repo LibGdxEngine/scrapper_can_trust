@@ -116,7 +116,6 @@ def test_exact_per_parent_per_channel_with_no_channel_allowance():
     result = run(crit, records=good, selected=selected, inputs=Inputs())
     assert result.status == PASSED
     assert "no_channel: c" in result.detail
-    assert crit.excluded_parents(CheckContext(records=good, selected=selected, inputs=Inputs())) == ["c"]
 
     missing = run(crit, records=good[:2], selected=selected, inputs=Inputs())
     assert missing.status == FAILED and missing.failing_keys == ("b",)
