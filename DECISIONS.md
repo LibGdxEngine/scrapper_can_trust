@@ -229,7 +229,7 @@ Known and left as it is:
 - **A message counts** when it is in a run that ended `done` or `not_done`, or it has an outbox row; messages of stale, stopped and failed runs do not.
 - **The goal has no tools.** The agent writes from the fenced lead record and looks nothing up.
 - **Leads with no fitting channel are listed as `no_channel`.**
-- **Key** `<lead key>#<channel>`; **dedupe key** `first_contact:<lead key>:<channel>`.
+- **Key** `<lead key>#<channel>`; **dedupe key** `first_contact:<channel>:<address>` (by address since the review; it was by lead).
 - **Limits:** `max_steps` 200, `budget_usd` 1.50, `budget_step_usd` 1.50, `max_rounds` 1, role `writer`. About 3.5 model calls per lead; 10 leads on 2 channels is estimated at $0.77 (English) to $1.05 (Arabic) at the default model's price. An estimate from the test's call counts, not a measured run.
 - WhatsApp and LinkedIn first-contact rules are the platforms' and the owner's responsibility at send time; this phase only records approved text.
 
@@ -253,7 +253,7 @@ Known and left as it is:
 - **"Complete only with its image" is held by criteria on posts whose image was generated**, because the file switch on the item is per run and a post over the cap has no file.
 - **Hashtag caps are a house rule:** instagram 10, tiktok 5, facebook 3, linkedin 3, x 2.
 - **Dedupe key** `post:<record id>`; delivering a post does not change the plan item.
-- **Limits:** `max_steps` 260, `budget_usd` 2.5, `budget_step_usd` 2.0. Three model calls per post; 15 posts are estimated at $0.65 (English) to $0.90 (Arabic), plus images at the configured estimate (`IMAGE_ESTIMATED_USD`, default $0.10 each).
+- **Limits:** `max_steps` 260, `budget_usd` 2.5, `budget_step_usd` 2.0. Three model calls per post with images on, two with images off; 15 posts with images are estimated at $0.65 (English) to $0.90 (Arabic), plus images at the configured estimate (`IMAGE_ESTIMATED_USD`, default $0.10 each).
 - **No live image call was made.**
 
 ## M9 Web surface (2026-12-21)
@@ -309,12 +309,22 @@ Every milestone was checked by an independent reviewer that did not build it. Ve
 
 - **A lead with no contact for any requested channel costs no model call** (`Select.skip`), and is listed as `no_channel`.
 
+**The two message goals (M10, M11), commit 198c4ab and the delivered-state fix after it**
+
+- **Messages are deduplicated by the address they go to**, not by lead: `first_contact:<channel>:<address>` and `follow_up:<channel>:<address>:<step>`. Two lead records that share one mailbox get one message; the other is left out with the reason shown.
+- **The opt-out line and the closing line are read only where such a line belongs** (the last line; for the closing line, the line before an opt-out line), and the phrases are instructions ("reply STOP", "to unsubscribe"). Before, "if you no longer wish to wait" passed as an opt-out line.
+- **No follow-up on a channel whose first message the owner refused.** When a lead has a first message in the outbox, only those channels can be followed up. The read tool names only those channels, and the done criterion fails a sequence on another one, so it is never offered for sending. The criterion needed the delivered state of related records, which the foundation did not give criteria before.
+- **Changing the dedupe rule changes both goals' spec hash**, so an unfinished run of either goal from before this change ends `stale`.
+
 Known limits the reviews named, left as they are:
 
 - **Code cannot check that a contact or a source URL really appeared in a tool result.** A model could invent one that passes every format rule. A ledger of URLs the tools returned, and a criterion that reads it, would close this; it is the first thing to build before sending is made live.
 - **A personal social handle cannot be told from a business one by its URL.**
 - **An occasion marked `[UNVERIFIED]` passes**, and code does not check that an occasion's date stays out of the copy or that a source URL is one the search returned.
 - **The scan that keeps tools away from the outbox catches honest code only**; a tool written to get around it (a built-up name) would pass. Tools are written by developers, not by a model, so this is a check against accidents.
+- **The model can save a first-contact message on a channel the owner did not ask for.** It fails the done check and is never offered for sending, and the follow-up tool ignores it, but it stays stored, and a later run for that channel skips that lead as already written to. The save tool cannot see the run's inputs; an input-aware validator hook on the item would close it.
+- **The follow-up read tool answers for any lead in the run's selection**, not only the one being worked on. Same client, and it returns no address.
+- **The list of invented events in follow-ups is a list of exact phrases.** "As discussed" is refused; "since I haven't had an answer" passes. The owner's approval of each message is the real check.
 - **A selection has no size limit.** A message run beyond about 57 leads stops at its step limit; the rest are picked up by the next run.
 - **`not_done` exits 0 in the terminal**, also for an outage or a budget stop: the run ended as designed and its reason is printed.
 
