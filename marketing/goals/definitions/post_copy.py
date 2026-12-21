@@ -12,7 +12,7 @@ The post record (run scope, parent = the plan item):
 
     plan_item, date, channel, copy_text, hashtags, alt_text, image_prompt,
     open_points, caption, image_path, image_request, image_model,
-    image_cost_usd, image_status
+    image_cost_usd, image_status, image_note
 
 The key is `<plan item key>-post`, ASCII like the plan item's key. `date`
 and `channel` are read by code from the plan item key (`<date>-<channel>-...`,
@@ -20,15 +20,23 @@ content_plan.plan_item_key), `caption` is the text that would be published
 (copy, a blank line, the hashtags), and the image fields are written by the
 image tool only: whatever the model sends for them is dropped. A post saved
 again after its image was made loses its image fields; the next call of the
-image tool attaches the same file again for free (tools/media.py).
+image tool attaches the same file again for free when the request (style and
+scene) is the same, and makes a new paid image when the scene changed
+(tools/media.py). `image_note` says why a post has no image ("no image (over
+the image limit of N)"); the publish payload shows it instead of a path.
 
 Images. With `images` on, the run asks the owner first (a `before_run`
-point: how many images, the model, the estimated cost), before any model or
-provider call. The first `image_cap` plan items of the selection get images;
-the image tool holds the cap and writes `image_status` "generated" or
-"over_cap". The image criteria (`enabled_by="images"`) check that every post
-was settled by that tool and that each generated image exists, is a PNG,
-JPEG or WebP by its header, has a short side of at least 512 px, and that
+point), before any model or provider call: how many posts get an image and
+how many do not, the provider, the model, the price per image, the expected
+cost and the most the images can cost (MAX_ATTEMPTS paid requests per post),
+and which profile colours or style words are left out of the requests. The
+image tool makes images only with that provider, model and (or a lower)
+price, read from the approved question in the store. The first `image_cap`
+plan items of the selection get images; the image tool holds the cap and
+writes `image_status` "generated" or "over_cap". The image criteria
+(`enabled_by="images"`) check that every post was settled by that tool and
+that each generated image exists, is a complete PNG, JPEG or WebP file
+(`criteria.image_check`), has a short side of at least 512 px, and that
 its request starts with the style prefix built by code from the profile's
 colours and style words, which ends with the no-text instruction. This
 checks that the brand style was requested, not what the picture looks like.
@@ -148,18 +156,40 @@ def images_payload(run_inputs: Any, selection: Sequence[Record], owner_profile: 
     images cannot be made, `problem` says why, so the owner can refuse.
     """
     configured = media.configured_image_model()
-    count = min(int(run_inputs.image_cap), len(selection))
+    cap = int(run_inputs.image_cap)
+    count = min(cap, len(selection))
+    without = len(selection) - count
     per_image = float(configured["estimated_usd_per_image"])
+    expected = round(count * per_image, 4)
+    most = round(count * media.MAX_ATTEMPTS * per_image, 4)
+    left_out = media.left_out_of_style(owner_profile)
+    summary = (f"{count} of {len(selection)} posts get an image from {configured['provider']} "
+               f"({configured['model']}) at about ${per_image:.2f} each: about ${expected:.2f} expected. "
+               f"At most ${most:.2f}: a post whose image comes back unusable is tried once more, so a post "
+               f"costs at most {media.MAX_ATTEMPTS} paid requests.")
+    if without:
+        summary += (f" {without} post{'s' if without != 1 else ''} get no image (over the image limit of "
+                    f"{cap}).")
+    if left_out:
+        summary += " Left out of the style: " + ", ".join(left_out) + "."
     return {
+        "summary": summary,
         "images": count,
         "posts": len(selection),
-        "image_cap": int(run_inputs.image_cap),
+        "posts_without_image": without,
+        "image_cap": cap,
         "image_provider": configured["provider"],
         "image_model": configured["model"],
         "estimated_usd_per_image": per_image,
-        "estimated_image_cost_usd": round(count * per_image, 4),
-        "note": "The estimate covers the images only; writing the copy uses the run's model budget. Each "
-                "image is checked by code (format, at least 512 px) and contains no text.",
+        "max_paid_requests_per_post": media.MAX_ATTEMPTS,
+        "estimated_image_cost_usd": expected,
+        "max_image_cost_usd": most,
+        "left_out_of_style": left_out,
+        "note": "The costs cover the images only; writing the copy uses the run's model budget. Each image "
+                "is checked by code (a complete PNG, JPEG or WebP file, at least 512 px). Images are made "
+                "only with the provider, model and price shown here; if they change, a new run asks again. "
+                "The request asks for no text; checks lower the risk of text in an image, they do not "
+                "remove it.",
         "problem": configured["problem"],
     }
 
@@ -213,8 +243,9 @@ class Post(BaseModel):
                     "people who cannot see it.")
     image_prompt: str = Field(
         min_length=1, max_length=media.MAX_SCENE,
-        description="The scene of the post's image, in English: people, objects, place, light. No text, "
-                    "words, letters, logos or quotes in the image.")
+        description="The scene of the post's image, in plain English: people, objects, place, light. Name "
+                    "nothing that carries writing (sign, banner, poster, menu, label, logo, board) and no "
+                    "words in capitals, prices, percentages or quotation marks.")
     open_points: list[str] = Field(
         default_factory=list, max_length=10,
         description="What the owner must confirm or supply, each as '[NEEDS INPUT: ...]'.")
@@ -224,6 +255,7 @@ class Post(BaseModel):
     image_model: SkipJsonSchema[str] = ""
     image_cost_usd: SkipJsonSchema[float | None] = None
     image_status: SkipJsonSchema[str] = ""
+    image_note: SkipJsonSchema[str] = ""
 
     @model_validator(mode="after")
     def _one_post(self) -> Post:
@@ -259,7 +291,7 @@ class Post(BaseModel):
             raise ValueError("; ".join(problems))
         # Written by the image tool only: a model-sent value would be a claim
         # about a file and a cost that code did not check.
-        self.image_path = self.image_request = self.image_model = self.image_status = ""
+        self.image_path = self.image_request = self.image_model = self.image_status = self.image_note = ""
         self.image_cost_usd = None
         return self
 
@@ -286,12 +318,19 @@ ITEM = ItemSpec(
 )
 
 
+NO_IMAGES_NOTE = "no image (this run makes no images)"
+
+
 def post_payload(record: Record) -> dict[str, Any]:
-    """What would be published: the caption, its image and alt text, where and when."""
+    """What would be published: the caption, its image (or why there is none), alt text, where and when.
+
+    A post over the image cap says so in words instead of an empty path, so
+    the owner approving the publication sees that it goes out without one.
+    """
     data = record.data
+    image = data.get("image_path") or data.get("image_note") or NO_IMAGES_NOTE
     return {"channel": data.get("channel", ""), "date": data.get("date", ""),
-            "caption": data.get("caption", ""), "image_path": data.get("image_path", ""),
-            "alt_text": data.get("alt_text", "")}
+            "caption": data.get("caption", ""), "image": image, "alt_text": data.get("alt_text", "")}
 
 
 def post_dedupe(record: Record) -> str:
@@ -367,10 +406,13 @@ At most: {", ".join(f"{ch} {n}" for ch, n in MAX_HASHTAGS.items())}. Do not repe
 {"; ".join(f"{lim.channel} {lim.chars} characters" for lim in channels.LIMITS if lim.part == "post")}.
 - `alt_text`: one or two sentences in the profile's language describing the image the post will show, for \
 people who cannot see it.
-- `image_prompt`: the scene of the post's image IN ENGLISH, built from the plan's visual idea: people, \
-objects, place, light, mood. Never ask for text, words, letters, numbers, a logo, a sign or a quote in the \
-image, and use no quotation marks: images carry no text, the words belong in `copy_text`. The brand's \
-colours and style are added by code; do not repeat them.
+- `image_prompt`: the scene of the post's image IN PLAIN ENGLISH, built from the plan's visual idea: \
+people, objects, place, light, mood. Images carry no text; the words belong in `copy_text`. So never name \
+anything that carries writing (a sign, banner, poster, menu, label, logo, chalkboard, screen text, book \
+title), never use words about writing (text, word, letter, caption, written, spelling, saying, reading, \
+listing), and use no words in capitals, no prices or percentages and no quotation marks. Show a person \
+with a book or a laptop rather than "reading". The brand's colours and style are added by code; do not \
+repeat them.
 - `open_points`: anything the owner must confirm or supply, as `[NEEDS INPUT: ...]`. Never put a \
 placeholder such as [link] or [price] in `copy_text` or `alt_text`.
 

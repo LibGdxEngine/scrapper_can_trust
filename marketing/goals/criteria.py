@@ -27,6 +27,7 @@ import itertools
 import math
 import re
 import struct
+import zlib
 from abc import ABC, abstractmethod
 from calendar import monthrange
 from collections import Counter, defaultdict
@@ -1207,9 +1208,100 @@ def image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _read_head(path: Path, size: int = 65536) -> bytes:
-    with open(path, "rb") as f:
-        return f.read(size)
+MAX_IMAGE_BYTES = 64 * 1024 * 1024  # a larger file is not checked as an image
+
+
+def _png_check(data: bytes) -> tuple[int, int] | None:
+    """Every chunk inside the file with a correct CRC, IHDR first (13 bytes), an IDAT, IEND last."""
+    i, first, seen_idat = 8, True, False
+    size: tuple[int, int] | None = None
+    while i + 12 <= len(data):
+        length = struct.unpack(">I", data[i:i + 4])[0]
+        kind = data[i + 4:i + 8]
+        end = i + 12 + length
+        if end > len(data):
+            return None
+        body = data[i + 8:i + 8 + length]
+        if struct.unpack(">I", data[end - 4:end])[0] != zlib.crc32(kind + body) & 0xFFFFFFFF:
+            return None
+        if first:
+            if kind != b"IHDR" or length != 13:
+                return None
+            width, height = struct.unpack(">II", body[:8])
+            size = (int(width), int(height))
+            first = False
+        elif kind == b"IDAT":
+            seen_idat = True
+        elif kind == b"IEND":
+            return size if seen_idat and end == len(data) and length == 0 else None
+        i = end
+    return None
+
+
+def _jpeg_check(data: bytes) -> tuple[int, int] | None:
+    """SOI, segments walked by their lengths up to the first SOS, a SOF among them, EOI at the end."""
+    if not data.endswith(b"\xff\xd9"):
+        return None
+    i, size = 2, None
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker == 0xFF:  # fill byte
+            i += 1
+            continue
+        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:  # no length field
+            i += 2
+            continue
+        if marker == 0xD9:  # EOI before any scan
+            return None
+        length = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if length < 2 or i + 2 + length > len(data) - 2:
+            return None
+        if marker in _JPEG_SOF:
+            if length < 8:
+                return None
+            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            size = (int(width), int(height))
+        if marker == 0xDA:  # start of scan: the frame must have come before it
+            return size
+        i += 2 + length
+    return None
+
+
+def _webp_check(data: bytes) -> tuple[int, int] | None:
+    """RIFF size equal to the file size, then a VP8 / VP8L / VP8X chunk inside the file."""
+    if len(data) < 20 or struct.unpack("<I", data[4:8])[0] + 8 != len(data):
+        return None
+    chunk_size = struct.unpack("<I", data[16:20])[0]
+    if 20 + chunk_size > len(data) or data[12:16] not in (b"VP8 ", b"VP8L", b"VP8X"):
+        return None
+    return image_size(data)
+
+
+def image_check(data: bytes) -> tuple[str, int, int] | None:
+    """(kind, width, height) of a complete PNG, JPEG or WebP file, else None.
+
+    The structure is checked, not only the first bytes, so a header that
+    claims a size over garbage is refused: PNG chunks, lengths and CRCs with
+    IHDR first, an IDAT and IEND last; JPEG segments walked by their lengths
+    to a frame header and a scan, and EOI at the end; WebP's RIFF size equal
+    to the file's. The pixels are not decoded (no image library): a file
+    that passes can still draw badly, but it is the kind of file it says.
+    Used by the image tool (tools/media.py) and by ImageHeader / MinShortSide.
+    """
+    kind = image_format(data)
+    check = {"png": _png_check, "jpeg": _jpeg_check, "webp": _webp_check}.get(kind or "")
+    size = check(data) if check is not None else None
+    if kind is None or size is None or size[0] <= 0 or size[1] <= 0:
+        return None
+    return kind, size[0], size[1]
+
+
+def _read_image(path: Path) -> bytes:
+    if path.stat().st_size > MAX_IMAGE_BYTES:
+        return b""
+    return path.read_bytes()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1229,7 +1321,8 @@ class FileExists(Criterion):
 
 @dataclass(frozen=True, kw_only=True)
 class ImageHeader(Criterion):
-    description: ClassVar[str] = "The file is a PNG, JPEG or WebP image by its header bytes."
+    description: ClassVar[str] = ("The file is a complete PNG, JPEG or WebP image (its structure is "
+                                  "checked, not only its header).")
     field: str
     formats: tuple[str, ...] = ("png", "jpeg", "webp")
 
@@ -1237,7 +1330,8 @@ class ImageHeader(Criterion):
         verdicts = []
         for r in self.records(ctx):
             path = _file_path(ctx, get_value(ctx, r, self.field))
-            kind = image_format(_read_head(path, 16)) if path is not None and path.is_file() else None
+            info = image_check(_read_image(path)) if path is not None and path.is_file() else None
+            kind = info[0] if info is not None else None
             wanted = "/".join(self.formats)
             verdicts.append((r, kind in self.formats, f"{self.field} is not a {wanted} image"))
         return self._per_record(verdicts)
@@ -1254,7 +1348,8 @@ class MinShortSide(Criterion):
         verdicts = []
         for r in self.records(ctx):
             path = _file_path(ctx, get_value(ctx, r, self.field))
-            size = image_size(_read_head(path)) if path is not None and path.is_file() else None
+            info = image_check(_read_image(path)) if path is not None and path.is_file() else None
+            size = (info[1], info[2]) if info is not None else None
             ok = size is not None and min(size) >= pixels
             verdicts.append((r, ok, f"{self.field} size {size} has a short side under {pixels} px"))
         return self._per_record(verdicts)

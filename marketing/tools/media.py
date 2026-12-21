@@ -6,32 +6,49 @@ writes the record's image fields. It writes a scene description (the post's
 item's key. Code does the rest:
 
 - the request is `style_prefix(profile)` + " Scene: " + the scene cut to
-  MAX_SCENE characters. The prefix is built from the Business Profile's
-  colours and style words and always ends with the instruction that the
+  MAX_SCENE characters + NO_TEXT again. The prefix is built from the Business
+  Profile's colours and style words and ends with the instruction that the
   image contains no text, letters, logos or watermarks (image models draw
-  Arabic and most other text as broken letters, and a post's text belongs
-  in its caption). The scene comes after the prefix, so it cannot replace
-  it; a scene that asks for text, quotes, or is not written in Latin letters
-  is refused before anything is sent (`scene_problem`);
-- the image is checked (PNG, JPEG or WebP by its header bytes; width and
-  height read from the header, at least MIN_SHORT_SIDE px on the short
-  side), written by code into the run's folder under an ASCII name made
-  from the plan item key, with a JSON sidecar holding the request, model
-  and cost, and its path, request, model and cost are written into the
-  post record by code (`image_status` "generated").
+  Arabic and most other text as broken letters, and a post's text belongs in
+  its caption); the same instruction closes the request, so it is the last
+  thing the image model reads whatever the scene says;
+- `text_problems` refuses a scene (and drops a profile colour or style word,
+  listed in the owner's approval) that names a carrier of writing (sign,
+  banner, menu, label, logo, caption, ...) or a verb of writing (spelling,
+  saying, reading, listing, written), has an all-capitals word, a digit with
+  % or a currency, quotation marks, letters outside the Latin script, or
+  words aimed at the image model (ignore, instead, rules, a second "Scene:").
+  This LOWERS the risk of text or of instructions in the picture; it does
+  not remove it: a blocklist cannot recognise every way of asking, and an
+  image model can draw text nobody asked for;
+- the image is checked by its structure (`criteria.image_check`: PNG chunks
+  and CRCs, JPEG segments, WebP RIFF size; at least MIN_SHORT_SIDE px on the
+  short side), written by code into the run's folder under an ASCII name made
+  from the plan item key and a hash of the exact request, with a JSON
+  sidecar holding the request, model and cost, and its path, request, model
+  and cost are written into the post record by code (`image_status`
+  "generated").
 
-Money and the record being processed:
+Money:
 
-- one record, one paid image. An image already on disk for this plan item
-  is attached again at no cost (a continuation, or a post whose copy was
-  saved again, which clears its image fields); at most MAX_ATTEMPTS paid
-  requests are made per record in a run, so a provider that keeps
-  returning unusable images cannot be paid for again and again;
-- the image cap is held here, not in the prompt: the first `image_cap`
-  plan items of the run's frozen selection (its order) get images, a later
-  one gets `image_status` "over_cap" and no request. The order is the
-  selection's, not the order calls arrive in, so which posts have images
-  does not depend on retries or continuations;
+- the owner approved the images for one provider, model and per-image
+  estimate (the run's `images` approval). Before any request the tool reads
+  that approval from the store and compares it with the provider it is about
+  to call (its name, `model` and `estimated_usd`, not the environment): a
+  different provider or model, or a higher estimate, is refused with nothing
+  sent and nothing charged, and so is a run with no approved `images`
+  question. A lower estimate passes: it cannot make the run spend more than
+  the owner agreed to. A new run asks again;
+- one request, one image: an image already on disk for the same request
+  (the same profile style and the same scene) is attached again at no cost
+  (a continuation, or a post whose copy was saved again); a changed scene is
+  a new request and a new paid image. At most MAX_ATTEMPTS paid requests are
+  made per post in a run, whatever the scenes, so a provider that keeps
+  returning unusable images cannot be paid for again and again; the owner is
+  shown that upper bound (count x MAX_ATTEMPTS x estimate);
+- the image cap is held here, not in the prompt: the first `image_cap` plan
+  items of the run's frozen selection (its order) get images, a later one
+  gets `image_status` "over_cap", an `image_note` saying so, and no request;
 - the tool reports what it cost with `report_cost`: the provider's reported
   cost (else the configured estimate, `GeneratedImage.cost_usd`), and 0.0
   on every path that sends nothing, so the goal guard charges exactly that.
@@ -47,8 +64,8 @@ one-image rule hold whatever key the model sends.
 
 The provider is `Toolbox.services["image_provider"]` (the goal runner's
 `image_provider=`), else `providers.image.image_provider()`, which reads
-IMAGE_PROVIDER; it is resolved at the first request, so a run with images
-off never needs one.
+IMAGE_PROVIDER; it is resolved at the first paid request, so a run with
+images off never needs one.
 """
 
 from __future__ import annotations
@@ -69,7 +86,7 @@ from marketing.core import settings  # noqa: F401  (loads .env before the os.get
 from marketing.core.profile import load_profile
 from marketing.core.store import Item, Store
 from marketing.core.text import slug
-from marketing.goals.criteria import image_format, image_size
+from marketing.goals.criteria import image_check
 from marketing.providers import image
 from marketing.tools.metering import ToolCost, report_cost
 
@@ -94,15 +111,25 @@ NO_TEXT = "The image contains no text, letters, numbers, logos or watermarks of 
 # every channel shows uncropped in the feed. A house rule.
 VERTICAL_FORMATS = frozenset({"story", "short_video"})
 
-# Words that ask an image model to draw text. A scene with one of them is
-# refused (the caption carries the text); so is a double-quoted string, the
-# usual way to say "write this".
-_TEXT_REQUEST = re.compile(
-    r"\b(text|texts|caption|captions|word|words|letter|letters|lettering|typography|typeface|font|fonts|"
-    r"logo|logos|watermark|watermarks|headline|headlines|slogan|slogans|tagline|written|writing|"
-    r"signage|label|labels|labelled|labeled|quote|quotes|says|saying|reads|inscription|title|titles)\b",
+# Things that carry writing, and verbs of writing: a scene that names one asks
+# the image model, plainly or not, to draw text (the caption carries the text).
+_WRITING = re.compile(
+    r"\b(text|texts|textual|caption|captions|subtitle|subtitles|word|words|wording|letter|letters|"
+    r"lettering|lettered|typography|typeface|font|fonts|logo|logos|watermark|watermarks|headline|"
+    r"headlines|slogan|slogans|tagline|taglines|sign|signs|signage|signboard|signboards|banner|banners|"
+    r"poster|posters|placard|placards|billboard|billboards|menu|menus|chalkboard|chalkboards|blackboard|"
+    r"blackboards|whiteboard|whiteboards|label|labels|labelled|labeled|labelling|labeling|inscription|"
+    r"inscribed|title|titles|quote|quotes|quoted|quoting|write|writes|wrote|writing|written|spell|spells|"
+    r"spelled|spelt|spelling|say|says|said|saying|read|reads|reading|list|lists|listed|listing)\b",
     re.IGNORECASE)
-_QUOTES = re.compile(r"[\"“”«»„]")
+# Words aimed at the model that reads the request, not at the picture.
+_INSTRUCTION = re.compile(r"\b(ignore|ignores|ignoring|instead|rule|rules|disregard|override|overrides)\b",
+                          re.IGNORECASE)
+_SCENE_LABEL = re.compile(r"\bscene\s*:", re.IGNORECASE)  # the code writes the only "Scene:"
+_HEX_COLOUR = re.compile(r"#[0-9A-Fa-f]{3,8}\b")             # #F5F0E6 is a colour, not a word in capitals
+_ALL_CAPS = re.compile(r"\b[A-Z]{2,}\b")
+_MONEY = re.compile(r"[%$€£¥₹]|\d\s*(?:usd|eur|gbp|egp|sar|aed)\b", re.IGNORECASE)
+_QUOTES = re.compile(r"[\"“”«»„`]")
 
 
 class PostImageError(RuntimeError):
@@ -117,39 +144,83 @@ class PostImageError(RuntimeError):
 # ---- the style prefix ----------------------------------------------------------------
 
 
-def _style_items(values: Any) -> list[str]:
-    items: list[str] = []
+def text_problems(text: str) -> list[str]:
+    """What in a text sent to the image model could ask it for text or give it instructions; [] when nothing.
+
+    Used for the agent's scene and for each profile colour and style word.
+    A blocklist: it lowers the risk, it cannot remove it.
+    """
+    text = " ".join(str(text or "").split())
+    problems = []
+    if any(c.isalpha() and not unicodedata.name(c, "").startswith("LATIN") for c in text):
+        problems.append("letters outside the Latin script (image models draw them as broken letters)")
+    writing = sorted({m.group(0).lower() for m in _WRITING.finditer(text)})
+    if writing:
+        problems.append(f"words about writing or things that carry it ({', '.join(writing)})")
+    caps = sorted(set(_ALL_CAPS.findall(_HEX_COLOUR.sub(" ", text))))
+    if caps:
+        problems.append(f"words in capitals ({', '.join(caps)})")
+    if _MONEY.search(text):
+        problems.append("a percentage, a currency sign or a price")
+    if _QUOTES.search(text):
+        problems.append("quotation marks")
+    orders = sorted({m.group(0).lower() for m in _INSTRUCTION.finditer(text)})
+    if _SCENE_LABEL.search(text):
+        orders.append("scene:")
+    if orders:
+        problems.append(f"instructions to the image model ({', '.join(orders)})")
+    return problems
+
+
+def _style_values(profile: Any) -> tuple[Any, Any]:
+    style = getattr(profile, "visual_style", None)
+    if style is None and isinstance(profile, Mapping):
+        style = profile.get("visual_style")
+    if isinstance(style, Mapping):
+        return style.get("colours"), style.get("style_words")
+    return getattr(style, "colours", None), getattr(style, "style_words", None)
+
+
+def _style_items(values: Any) -> tuple[list[str], list[str]]:
+    """(kept, left out): each value on one line, cut to length; one that fails text_problems is left out."""
+    kept: list[str] = []
+    left_out: list[str] = []
     for value in values if isinstance(values, (list, tuple)) else []:
         text = " ".join(str(value).split())[:MAX_STYLE_CHARS].strip()
-        if text and text not in items:
-            items.append(text)
-    return items[:MAX_STYLE_ITEMS]
+        if not text or text in kept or text in left_out:
+            continue
+        (left_out if text_problems(text) else kept).append(text)
+    return kept[:MAX_STYLE_ITEMS], left_out
+
+
+def left_out_of_style(profile: Any) -> list[str]:
+    """The profile's colours and style words that are NOT put into image requests (text_problems)."""
+    colours, words = _style_values(profile)
+    return _style_items(colours)[1] + _style_items(words)[1]
 
 
 def style_prefix(profile: Any) -> str:
     """The start of every image request, built from the profile's visual style; ends with NO_TEXT.
 
-    Colours and style words are used as the owner typed them (hex codes,
-    colour names, Arabic words alike), each on one line and cut to length,
-    so a profile field cannot add instructions of its own. A profile
-    without them still gets the no-text instruction.
+    Each colour and style word is put on one line and cut to length; one
+    that could ask for text or carry an instruction (`text_problems`) is
+    left out and named in the owner's approval (`left_out_of_style`). A
+    profile without usable ones still gets the no-text instruction.
     """
-    style = getattr(profile, "visual_style", None)
-    if style is None and isinstance(profile, Mapping):
-        style = profile.get("visual_style")
-    if isinstance(style, Mapping):
-        colours, words = style.get("colours"), style.get("style_words")
-    else:
-        colours, words = getattr(style, "colours", None), getattr(style, "style_words", None)
-    colour_text = ", ".join(_style_items(colours)) or "not specified"
-    style_text = ", ".join(_style_items(words)) or "not specified"
+    colours, words = _style_values(profile)
+    colour_text = ", ".join(_style_items(colours)[0]) or "not specified"
+    style_text = ", ".join(_style_items(words)[0]) or "not specified"
     return (f"An on-brand image for a social media post. Brand colours: {colour_text}. "
             f"Visual style: {style_text}. {NO_TEXT}")
 
 
 def image_request(profile: Any, scene: str) -> str:
-    """What the provider receives: the code-built prefix, then the scene cut to MAX_SCENE characters."""
-    return f"{style_prefix(profile)} Scene: {' '.join(scene.split())[:MAX_SCENE]}"
+    """What the provider receives: the prefix, the scene cut to MAX_SCENE characters, then NO_TEXT again.
+
+    The no-text instruction comes last so the image model's final
+    instruction is always that one, whatever the scene says.
+    """
+    return f"{style_prefix(profile)} Scene: {' '.join(scene.split())[:MAX_SCENE]} {NO_TEXT}"
 
 
 def scene_problem(scene: str) -> str:
@@ -157,16 +228,12 @@ def scene_problem(scene: str) -> str:
     text = " ".join(str(scene or "").split())
     if not text:
         return "image_prompt is empty: describe the scene the image shows, in English."
-    foreign = [c for c in text if c.isalpha() and not unicodedata.name(c, "").startswith("LATIN")]
-    if foreign:
-        return ("image_prompt must be written in English (Latin letters only): image models draw other "
-                "scripts as broken letters.")
-    hits = sorted({match.group(0).lower() for match in _TEXT_REQUEST.finditer(text)})
-    if hits or _QUOTES.search(text):
-        named = ", ".join(hits) if hits else "a quoted phrase"
-        return (f"image_prompt asks for text in the image ({named}). Describe only what is seen: people, "
-                "objects, place, light. The post's words go in copy_text, never in the image.")
-    return ""
+    problems = text_problems(text)
+    if not problems:
+        return ""
+    return (f"image_prompt cannot be sent to the image model: it has {'; '.join(problems)}. Describe only "
+            "what is seen, in plain English: people, objects, place, light, mood. Name no sign, menu, "
+            "label or other thing that carries writing; the post's words go in copy_text.")
 
 
 # ---- configuration ---------------------------------------------------------------------
@@ -209,8 +276,15 @@ def configured_image_model() -> dict[str, Any]:
 
 
 def _estimate(args: Mapping[str, Any]) -> float:
-    """IMAGE_ESTIMATED_USD: one image at the configured estimate (the guard reserves it before the call)."""
-    return image.image_estimated_usd()
+    """One image at the per-image estimate the owner is shown (configured_image_model), reserved first.
+
+    One call sends at most one request, and a post gets at most MAX_ATTEMPTS
+    paid requests, so what the guard reserves for images in a run is at most
+    count x MAX_ATTEMPTS x this estimate: the upper bound in the approval.
+    The fake provider is free (0.0). A call to a provider other than the
+    approved one is refused by the tool before anything is sent.
+    """
+    return float(configured_image_model()["estimated_usd_per_image"])
 
 
 # The tool reports its real cost itself (0.0 when it sends nothing), so there
@@ -222,9 +296,55 @@ POST_IMAGE_COST = ToolCost(estimate=_estimate)
 
 
 def file_stem(plan_item: str) -> str:
-    """The ASCII file name (without extension) of a plan item's image: a slug and 8 hex of its sha1."""
+    """The ASCII name of a plan item's files: a slug and 8 hex of its sha1 (the attempts sidecar)."""
     digest = hashlib.sha1(plan_item.encode("utf-8")).hexdigest()[:8]
     return f"{slug(plan_item, 'post', max_length=60)}-{digest}"
+
+
+def image_stem(plan_item: str, request: str) -> str:
+    """The ASCII name of the image made from one exact request: re-attached only for the same request."""
+    return f"{file_stem(plan_item)}-{hashlib.sha256(request.encode('utf-8')).hexdigest()[:12]}"
+
+
+def provider_identity(provider: Any) -> tuple[str, str, float | None]:
+    """(provider name, model, per-image estimate) of the provider object a request would really use."""
+    if isinstance(provider, image.FakeImages):
+        name = "fake"
+    elif isinstance(provider, image.OpenRouterImages):
+        name = "openrouter"
+    else:
+        name = str(getattr(provider, "provider_name", "") or type(provider).__name__)
+    price = getattr(provider, "estimated_usd", None)
+    known = float(price) if isinstance(price, (int, float)) and not isinstance(price, bool) else None
+    return name, str(getattr(provider, "model", "") or ""), known
+
+
+def approved_images(store: Store, run_id: int) -> dict[str, Any] | None:
+    """The payload of this run's approved `images` question, or None when there is none."""
+    for approval in store.list_approvals(run_id):
+        if approval.kind == "point" and approval.point == IMAGES_INPUT and approval.status == "approved":
+            return dict(approval.payload)
+    return None
+
+
+def approval_mismatch(approved: Mapping[str, Any], provider: Any) -> list[str]:
+    """What differs between the approved images and the provider about to be called; [] when nothing.
+
+    A lower per-image estimate is not a difference: it cannot spend more
+    than the owner agreed to.
+    """
+    name, model, price = provider_identity(provider)
+    changes = []
+    if name != approved.get("image_provider"):
+        changes.append(f"the provider is {name!r}, the owner approved {approved.get('image_provider')!r}")
+    if model != approved.get("image_model"):
+        changes.append(f"the model is {model!r}, the owner approved {approved.get('image_model')!r}")
+    agreed = approved.get("estimated_usd_per_image")
+    if price is None or not isinstance(agreed, (int, float)) or price > float(agreed) + 1e-9:
+        shown = "unknown" if price is None else f"${price:.4f}"
+        changes.append(f"the estimate per image is {shown}, the owner approved "
+                       f"${float(agreed or 0):.4f}")
+    return changes
 
 
 _EXTENSIONS = {"png": ".png", "jpeg": ".jpg", "webp": ".webp"}
@@ -254,6 +374,11 @@ def _existing_image(folder: Path, stem: str) -> Path | None:
 
 
 # ---- the tool --------------------------------------------------------------------------
+
+
+def over_cap_note(cap: int) -> str:
+    """What a post over the image cap shows instead of an image (record, publish payload)."""
+    return f"no image (over the image limit of {cap})"
 
 
 def _selection(store: Store, run_id: int) -> list[str]:
@@ -310,74 +435,80 @@ def make_post_image(toolbox: Toolbox) -> BaseTool:
         if keys.index(plan_item) >= cap:
             report_cost(0.0)
             attach(store, post, {"image_status": OVER_CAP, "image_path": "", "image_request": "",
-                                 "image_model": "", "image_cost_usd": None})
+                                 "image_model": "", "image_cost_usd": None,
+                                 "image_note": over_cap_note(cap)})
             return (f"No image for this post: the run makes images for its first {cap} posts only (the image "
                     "cap). The post is complete without one; stop.")
 
-        folder = Path(services["run_dir"]) / IMAGES_FOLDER
-        stem = file_stem(plan_item)
-        sidecar = folder / f"{stem}.json"
-        found = _existing_image(folder, stem)
-        if found is not None:
-            # Paid for earlier in this run: attached again, never bought again.
-            report_cost(0.0)
-            meta = _read_json(sidecar)
-            relative = found.relative_to(root).as_posix()
-            attach(store, post, {"image_status": GENERATED, "image_path": relative,
-                                 "image_request": str(meta.get("request") or ""),
-                                 "image_model": str(meta.get("model") or ""),
-                                 "image_cost_usd": meta.get("cost_usd")})
-            return f"The image for this post already exists ({relative}); no new image was bought. Stop."
-
-        attempts = int(_read_json(sidecar).get("attempts") or 0)
-        if attempts >= MAX_ATTEMPTS:
-            report_cost(0.0)
-            return (f"Not generated: this post already had {attempts} paid image requests in this run, the "
-                    "most allowed. Stop; the owner will see that it has no image.")
         scene = str(post.data.get("image_prompt") or "")
         problem = scene_problem(scene)
         if problem:
             report_cost(0.0)
             return f"Not generated: {problem} Save the post again with save_post, then call this tool again."
+        request = image_request(load_profile(store, run.client), scene)
 
-        profile = load_profile(store, run.client)
-        request = image_request(profile, scene)
+        folder = Path(services["run_dir"]) / IMAGES_FOLDER
+        stem = image_stem(plan_item, request)
+        found = _existing_image(folder, stem)
+        if found is not None:
+            # The same request was paid for earlier in this run: attached again, never bought again.
+            report_cost(0.0)
+            meta = _read_json(folder / f"{stem}.json")
+            relative = found.relative_to(root).as_posix()
+            attach(store, post, {"image_status": GENERATED, "image_path": relative, "image_request": request,
+                                 "image_model": str(meta.get("model") or ""),
+                                 "image_cost_usd": meta.get("cost_usd"), "image_note": ""})
+            return f"The image for this post already exists ({relative}); no new image was bought. Stop."
+
+        counter = folder / f"{file_stem(plan_item)}.json"  # paid requests for this post, whatever the scene
+        attempts = int(_read_json(counter).get("attempts") or 0)
+        if attempts >= MAX_ATTEMPTS:
+            report_cost(0.0)
+            return (f"Not generated: this post already had {attempts} paid image requests in this run, the "
+                    "most allowed. Stop; the owner will see that it has no image.")
         try:
             provider = services.get("image_provider") or image.image_provider()
         except image.MediaConfigError as exc:
             raise PostImageError(f"No image provider is configured ({exc}). Nothing was sent; stop.",
                                  request_sent=False) from None
+        approved = approved_images(store, run_id)
+        changes = (["this run has no approved question about its images"] if approved is None
+                   else approval_mismatch(approved, provider))
+        if changes:
+            report_cost(0.0)
+            return ("Not generated: the images are not the ones the owner approved: " + "; ".join(changes)
+                    + ". Nothing was sent and nothing was charged. Stop. The owner can start a new run, "
+                    "which asks about the images again.")
         folder.mkdir(parents=True, exist_ok=True)
         # Counted before the request leaves: a request whose answer is lost
         # (a timeout, a crash) may still have been paid for.
-        _write(sidecar, json.dumps({"plan_item": plan_item, "attempts": attempts + 1}).encode("utf-8"))
+        _write(counter, json.dumps({"plan_item": plan_item, "attempts": attempts + 1}).encode("utf-8"))
         try:
             aspect = _aspect_ratio(store, run.upstream_run_id, plan_item)
             made = provider.generate(request, aspect_ratio=aspect, output_format="png")
         except image.MediaProviderError as exc:
             if not exc.request_sent:
-                _write(sidecar, json.dumps({"plan_item": plan_item, "attempts": attempts}).encode("utf-8"))
+                _write(counter, json.dumps({"plan_item": plan_item, "attempts": attempts}).encode("utf-8"))
             raise PostImageError(f"The image provider failed: {exc}. Do not call again for this post unless "
                                  "the error says nothing was sent.", request_sent=exc.request_sent,
                                  cost_usd=exc.cost_usd) from None
         report_cost(made.cost_usd)  # paid: the provider's figure, else the configured estimate
-        kind = image_format(made.data[:16])
-        size = image_size(made.data)
-        if kind is None or size is None or min(size) < MIN_SHORT_SIDE:
-            what = "not a PNG, JPEG or WebP image" if kind is None or size is None else \
-                f"{size[0]}x{size[1]} px, under {MIN_SHORT_SIDE} px on its short side"
+        info = image_check(made.data)
+        if info is None or min(info[1], info[2]) < MIN_SHORT_SIDE:
+            what = ("not a complete PNG, JPEG or WebP file" if info is None else
+                    f"{info[1]}x{info[2]} px, under {MIN_SHORT_SIDE} px on its short side")
             raise PostImageError(f"The provider returned an image that cannot be used ({what}). It was paid "
                                  "for once and is not kept.", request_sent=True, cost_usd=made.cost_usd)
+        kind, width, height = info
         path = folder / f"{stem}{_EXTENSIONS[kind]}"
         _write(path, made.data)
-        meta = {"plan_item": plan_item, "attempts": attempts + 1, "request": request, "model": made.model,
-                "cost_usd": made.cost_usd, "cost_reported": made.cost_reported, "width": size[0],
-                "height": size[1]}
-        _write(sidecar, json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+        meta = {"plan_item": plan_item, "request": request, "model": made.model, "cost_usd": made.cost_usd,
+                "cost_reported": made.cost_reported, "width": width, "height": height}
+        _write(folder / f"{stem}.json", json.dumps(meta, ensure_ascii=False).encode("utf-8"))
         relative = path.relative_to(root).as_posix()
         attach(store, post, {"image_status": GENERATED, "image_path": relative, "image_request": request,
-                             "image_model": made.model, "image_cost_usd": made.cost_usd})
-        return f"Image saved for this post: {relative} ({size[0]}x{size[1]} px). The post is complete; stop."
+                             "image_model": made.model, "image_cost_usd": made.cost_usd, "image_note": ""})
+        return f"Image saved for this post: {relative} ({width}x{height} px). The post is complete; stop."
 
     def generate_post_image(plan_item: str) -> str:
         """Make the image of a saved post from its image_prompt, and attach it to the post.

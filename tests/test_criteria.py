@@ -1,6 +1,7 @@
 """marketing.goals.criteria: every done criterion with passing, failing and not_checked records."""
 
 import struct
+import zlib
 
 import pytest
 from pydantic import BaseModel
@@ -47,6 +48,7 @@ from marketing.goals.criteria import (
     Where,
     WithinCharLimit,
     expected_post_count,
+    image_check,
     image_format,
     image_size,
     inputs,
@@ -529,6 +531,62 @@ def test_image_header_parsing(data, kind, size):
     assert image_size(data) == size
 
 
+def png_file(width, height):
+    """A complete PNG: IHDR, one IDAT, IEND, each with its CRC (the pixels are not decoded)."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"\x00" * 16))
+            + chunk(b"IEND", b""))
+
+
+def jpeg_file(width, height):
+    """A complete JPEG: SOI, APP0, SOF0, SOS, scan bytes, EOI."""
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00" + b"\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    sof = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, height, width, 1) + b"\x01\x11\x00"
+    sos = b"\xff\xda" + struct.pack(">HB", 8, 1) + b"\x01\x00\x00\x3f\x00"
+    return b"\xff\xd8" + app0 + sof + sos + b"\x12\x34\xff\x00\x56" + b"\xff\xd9"
+
+
+@pytest.mark.parametrize(("data", "info"), [
+    (png_file(1024, 768), ("png", 1024, 768)),
+    (jpeg_file(640, 480), ("jpeg", 640, 480)),
+    (webp_vp8(800, 600), ("webp", 800, 600)),
+    (webp_vp8l(300, 200), ("webp", 300, 200)),
+    (webp_vp8x(2048, 1536), ("webp", 2048, 1536)),
+], ids=["png", "jpeg", "webp_vp8", "webp_vp8l", "webp_vp8x"])
+def test_image_check_passes_complete_files(data, info):
+    assert image_check(data) == info
+
+
+def test_image_check_refuses_a_header_over_garbage_and_broken_files():
+    good_png, good_jpeg, good_webp = png_file(1024, 1024), jpeg_file(800, 800), webp_vp8x(900, 900)
+    forged = png(4096, 4096) + b"\x00garbage" * 50          # a header that claims 4096x4096
+    assert image_format(forged) == "png" and image_size(forged) == (4096, 4096)  # the header alone passes
+    broken_crc = bytearray(good_png)
+    broken_crc[29] ^= 0xFF                                    # a byte of IHDR's CRC
+    no_idat = png_file(10, 10).replace(b"IDAT", b"IDAX")      # CRC breaks too, and no IDAT
+    cases = {
+        "forged png header": forged,
+        "png with a wrong crc": bytes(broken_crc),
+        "png without idat": no_idat,
+        "png cut short": good_png[:-6],
+        "png with bytes after iend": good_png + b"x",
+        "png length past the end": good_png[:8] + struct.pack(">I", 10**6) + good_png[12:],
+        "jpeg without eoi": good_jpeg[:-2],
+        "jpeg without a frame": good_jpeg.replace(b"\xff\xc0", b"\xff\xe1"),
+        "jpeg header only": jpeg(640, 480)[:20] + b"\xff\xd9",
+        "jpeg segment past the end": b"\xff\xd8\xff\xe0\xff\xff" + b"\x00" * 10 + b"\xff\xd9",
+        "webp riff size wrong": good_webp[:4] + struct.pack("<I", 9999) + good_webp[8:],
+        "webp cut short": good_webp[:-2],
+        "webp unknown chunk": good_webp[:12] + b"ABCD" + good_webp[16:],
+        "not an image": b"GIF89a" + b"\x00" * 40,
+        "empty": b"",
+    }
+    for name, data in cases.items():
+        assert image_check(data) is None, name
+
+
 def test_not_an_image():
     assert image_format(b"GIF89a....") is None
     assert image_size(b"hello") is None
@@ -537,8 +595,9 @@ def test_not_an_image():
 def test_file_criteria(tmp_path):
     images = tmp_path / "goals" / "posts" / "1" / "images"
     images.mkdir(parents=True)
-    (images / "big.png").write_bytes(png(1024, 1024))
-    (images / "small.jpg").write_bytes(jpeg(800, 400))
+    (images / "big.png").write_bytes(png_file(1024, 1024))
+    (images / "small.jpg").write_bytes(jpeg_file(800, 400))
+    (images / "forged.png").write_bytes(png(4096, 4096) + b"\x00" * 64)  # a header over garbage
     (images / "fake.png").write_bytes(b"not an image")
     (images / "wide.webp").write_bytes(webp_vp8x(1600, 900))
     (tmp_path.parent / "outside.png").write_bytes(png(1024, 1024))
@@ -557,10 +616,13 @@ def test_file_criteria(tmp_path):
     header = ImageHeader(field="image_path")
     assert run(header, records=[big, small, wide], root=tmp_path).status == PASSED
     assert run(header, records=[fake], root=tmp_path).status == FAILED
+    forged = rec("forged", {"image_path": "goals/posts/1/images/forged.png"})
+    assert run(header, records=[forged], root=tmp_path).failing_keys == ("forged",)
 
     side = MinShortSide(field="image_path", pixels=512)
     assert run(side, records=[big, wide], root=tmp_path).status == PASSED
     assert run(side, records=[small, fake], root=tmp_path).failing_keys == ("small", "fake")
+    assert run(side, records=[forged], root=tmp_path).failing_keys == ("forged",)
 
 
 def test_image_criteria_off_when_images_disabled(tmp_path):
