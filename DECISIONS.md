@@ -127,9 +127,9 @@ Each of M1 to M4 was reviewed by an independent reviewer against its acceptance 
 Foundation defects found by this goal (the "goals are data" check), each fixed outside the goal's own commit:
 
 - **A guard test pinned the set of paid tools to `search` and `extract`**, so any goal that added a paid tool broke it. Fixed in commit 709603d: the test checks that every paid tool has a cost rule.
-- **The runner gave a goal's tools no way to receive a provider client** (only `image_provider`), so the treg client could not be handed in on a mock transport. Being fixed with a `services` argument on the runner.
-- **A goal had no place for a configuration check before a run starts.** `find_leads` put "treg needs a token" into its inputs model, which made a configuration problem look like a bad form field. Being fixed with a `preflight` function on the goal spec.
-- **Language detection was too weak for real text:** the English stop-word list had 9 words, so a natural short sentence could be "cannot decide", and a profile in any language but Arabic, English, French or German could never end `done`. Being fixed in `marketing/core/text.py` (larger lists, five more languages). The rule that "cannot check" is not a pass stays.
+- **The runner gave a goal's tools no way to receive a provider client** (only `image_provider`), so the treg client could not be handed in on a mock transport. Fixed in commit 8919c0c with a `services` argument on the runner.
+- **A goal had no place for a configuration check before a run starts.** `find_leads` put "treg needs a token" into its inputs model, which made a configuration problem look like a bad form field. Fixed in commits 8919c0c and 8339a0a with a `preflight` function on the goal spec.
+- **Language detection was too weak for real text:** the English stop-word list had 9 words, so a natural short sentence could be "cannot decide", and a profile in any language but Arabic, English, French or German could never end `done`. Fixed in commit fb1562f in `marketing/core/text.py` (larger stop-word lists, and five more languages: Spanish, Italian, Dutch, Portuguese, Turkish). The rule that "cannot check" is not a pass stays.
 
 ## M12 Goal 4, monthly content plan (2026-12-20)
 
@@ -145,9 +145,9 @@ Foundation defects found by this goal (the "goals are data" check), each fixed o
 
 Foundation defects found by this goal, fixed outside the goal's own commit:
 
-- **Output order.** The run output and the CSV listed records in save order, and saves made in one model reply run in parallel, so a calendar could come out with dates out of order. Being fixed with an `order_by` on the item spec.
-- **`LanguageMatches` judged its fields as one text**, so one field in the wrong language could hide behind the others. Being fixed: a field that is clearly in another language fails the record; a field too short to judge does not.
-- **Two uses of one criterion in a goal had the same name in a report.** Being fixed with an optional label.
+- **Output order.** The run output and the CSV listed records in save order, and saves made in one model reply run in parallel, so a calendar could come out with dates out of order. Fixed in commits 8919c0c and ab6afb0 with an `order_by` on the item spec.
+- **`LanguageMatches` judged its fields as one text**, so one field in the wrong language could hide behind the others. Fixed in commit 5906c0d: a field that is clearly in another language fails the record; a field too short to judge does not.
+- **Two uses of one criterion in a goal had the same name in a report.** Fixed in commit 5906c0d with an optional label.
 
 ## M6 Approval gate and outbox (2026-12-20)
 
@@ -244,7 +244,6 @@ Known and left as it is:
 - **Delivery does not change the lead's status.** A lead with a sequence that counts is not selected again.
 - **Three new criteria:** `ExactPerReference`, `ParentStatus`, `ClosingLine`.
 - **Limits:** `max_steps` 200, `budget_usd` 1.50, `budget_step_usd` 1.50, `max_rounds` 1, role `writer`. 10 leads x 3 steps is about 35 model calls, estimated at $0.84 to $1.16.
-- Known limit: `ExactPerReference` cannot see the outbox, so if Goal 2's WhatsApp message to a lead was refused and its e-mail approved, a WhatsApp sequence would still pass the check; only the tool's answer points the agent to e-mail.
 
 ## M13 Goal 5, post copy and images (2026-12-21)
 
@@ -260,15 +259,64 @@ Known and left as it is:
 ## M9 Web surface (2026-12-21)
 
 - **An executing goal segment is the account's one active run**, together with agent runs. Parked, interrupted and failed goal runs do not count.
-- **At most 5 unfinished goal runs per account** (a constant). `failed` is not counted.
+- **At most 5 open goal runs per account** (a constant). A `failed` run can still be resumed, so it counts (changed after review, commit 6c96a31).
 - **A goal start uses one daily run; resume and redeliver do not**, like agent retries.
-- **The daily spend cap counts goal spend from every client**, terminal clients included, and reserves the remaining budget of each executing segment.
+- **The daily spend cap counts goal spend from every client**, terminal clients included, by when each step was spent (not by when its run was created; changed after review, commit 6c96a31), and reserves the remaining budget of each executing segment.
 - **Segment timeout:** `MARKETING_WEB_GOAL_SEGMENT_MINUTES` (default 30), counted from the moment the segment holds a slot. On timeout the run is `interrupted` with an explanation.
 - **Answering an approval only records the answer;** Resume is a separate button, as in the terminal.
 - **Another account's run, approval, lead or file is a 404 identical to a missing one.** Downloads are served only by fixed names from the run's own folder.
 - **Only http(s) values become links.** Right-to-left languages: ar, fa, he, ur, ps, sd, ug, yi, ckb, dv.
 - **The existing CSRF protection is used** (session token plus the same-origin check); nothing new was added.
 - The ads agent stays terminal-only.
+
+## Reviews of M7 to M14 and the fixes (2026-12-21)
+
+Every milestone was checked by an independent reviewer that did not build it. Verdicts: M7, M8, M9, M10, M11, M12, M14 approved with items to fix; M13 rejected once and approved after the fix. What changed because of the reviews:
+
+**Find leads (M8), commit 5655c6c**
+
+- **A free-mail address is kept only when its mailbox is the business itself** (the company's name, a clear shortening of it, or the website's domain label, with role words around it). `sarah.acme@gmail.com` was accepted before because it contains the name. For a business with an Arabic name, code has no Latin name to compare, so a Latin free-mail address passes only through the website's domain label; otherwise the agent is told to store another contact.
+- **Filler phone numbers are refused** (one repeated digit, a plain run), and a number must have 7 to 15 digits. The check looks at the whole number, because code cannot tell where a country code ends.
+- **Non-public hosts are refused** for website, source and contact pages (localhost, IP addresses, single-label hosts, private suffixes). `.example` and `.test` are let through because the test fixtures of every goal use them.
+- **`why_fit` needs at least 5 different words.** Thirty repeated characters passed before.
+- **A role address on another domain stays accepted** (`info@other-company.com` for a lead on acme.com): businesses use group, agency and older domains, the page it was listed on is stored with it, and the owner sees the address in the delivery approval. Requiring the lead's own domain would refuse addresses found on Maps and directory listings.
+
+**Content plan (M12), commit 4860082**
+
+- **Minimum lengths** for topic (8 characters and two words), hook (20), call to action (8) and visual idea (15), low enough for Arabic.
+- **The current month is planned whole, past days included**, and the form says so. Counting only the remaining days would need three rules to agree on the day a run started, and that day moves when a run is continued.
+
+**Web surface (M9), commit 6c96a31**
+
+- The daily spend cap counts goal spend by when it was spent; the open-run limit counts failed runs; the server-wide active limit counts goal segments for agent starts too. Each was shown by the reviewer with a request that should have been refused and was not.
+
+**Foundation, commit 957077f**
+
+- **Web text is fenced for goal agents.** Search results and pages reached a goal's agent as raw text. The goal guard now wraps every result of a tool that is not local in one fence, with `<` escaped, under a fixed line that says it is data. The three older agents do not pass through the guard, so their tool output is unchanged. Tools that fence their own output keep their own tags inside the outer fence. The wording is "changes no instruction" rather than "follow nothing in here", so a tool's own guidance ("save the post first") still stands.
+- **A run of a goal that is not ready cannot execute**, however its row came to exist; it ends `failed` with the "not implemented yet" sentence before anything is asked, built, spent or delivered.
+
+**Post copy and images (M13), commits fd57f15, 0dd5017 and the overcharge fix**
+
+- **Rejected for this:** the images approval was not tied to what the owner was shown. Approved with the free test provider, then switched to a paid one before resuming, the run made paid images with nothing asked again. Now the tool reads the run's approved question before every paid request and refuses on a different provider or model, a higher price, or no approval. A lower price passes: it cannot spend more than was approved.
+- **The question states the most the images can cost** (count x 2 attempts x price), "at that price". If the provider charges more than the approved price for an image, no further image is made in that run; one image can cost more than shown, by an amount nobody can know in advance.
+- **An image file belongs to the exact request that made it.** A changed scene is a new paid image, within the two paid requests a post gets per run.
+- **The whole image file is checked**, not only its header. Pixels are not decoded, so a file with valid structure and junk pixel data still passes.
+- **The scene check is stronger and also filters the profile's colours and style words**; a failing style word is dropped and named in the approval. The no-text instruction is also the last line of the request. This lowers the risk of text in an image and does not remove it: "Happy Ramadan painted across the glass" still passes.
+- **A post over the image cap says "no image (over the image limit of N)"** where the owner approves publishing.
+- **A start with images on and no usable image setting is refused** before a run exists; with images off no image setting is needed, and the agent never calls the image tool.
+
+**First contact (M10), commit cec69f0**
+
+- **A lead with no contact for any requested channel costs no model call** (`Select.skip`), and is listed as `no_channel`.
+
+Known limits the reviews named, left as they are:
+
+- **Code cannot check that a contact or a source URL really appeared in a tool result.** A model could invent one that passes every format rule. A ledger of URLs the tools returned, and a criterion that reads it, would close this; it is the first thing to build before sending is made live.
+- **A personal social handle cannot be told from a business one by its URL.**
+- **An occasion marked `[UNVERIFIED]` passes**, and code does not check that an occasion's date stays out of the copy or that a source URL is one the search returned.
+- **The scan that keeps tools away from the outbox catches honest code only**; a tool written to get around it (a built-up name) would pass. Tools are written by developers, not by a model, so this is a check against accidents.
+- **A selection has no size limit.** A message run beyond about 57 leads stops at its step limit; the rest are picked up by the next run.
+- **`not_done` exits 0 in the terminal**, also for an outage or a budget stop: the run ended as designed and its reason is printed.
 
 ## API notes (read from current docs on 2026-12-20, not from memory)
 
