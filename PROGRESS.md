@@ -37,6 +37,7 @@ Order: M0 to M7, then M8, M9, then the leads chain (M10, M11) and the content ch
 
 ## Checks last run
 
+- Final tree (commit cd6e223, 2026-12-21): `pytest tests -q` 1712 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 47 source files".
 - Baseline on `main` (2026-12-20): `pytest tests -q` 334 passed.
 - After M6 to M14 (commit ae28969, 2026-12-21): `omc ralph verify` exit 0 ("clean vs baseline": the whole suite, `ruff check .` and `mypy`). The last whole-suite count on this tree, from the follow-up goal's builder: 1496 passed; `mypy`: no issues in 47 source files.
 - After M5 (commit cbba8f3): `pytest tests -q` 930 passed; `ruff check .` "All checks passed!"; `mypy` "Success: no issues found in 23 source files"; `omc ralph verify` exit 0.
