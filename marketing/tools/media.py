@@ -205,21 +205,6 @@ def configured_image_model() -> dict[str, Any]:
             "problem": problem or f"IMAGE_PROVIDER={choice!r} is not known; use 'openrouter' or 'fake'."}
 
 
-def image_setup_problem() -> str:
-    """A problem with the image settings that holds whether or not a run makes images; "" when none.
-
-    An unset IMAGE_PROVIDER is not one of them: a run without images needs
-    none (see the post copy goal's preflight).
-    """
-    if not (os.getenv("IMAGE_PROVIDER") or "").strip():
-        try:
-            image.image_estimated_usd()
-        except image.MediaConfigError as exc:
-            return str(exc)
-        return ""
-    return str(configured_image_model()["problem"])
-
-
 # ---- cost ------------------------------------------------------------------------------
 
 

@@ -138,14 +138,24 @@ def post_fields(record: dict[str, Any], *, arabic: bool = False) -> dict[str, An
             "open_points": []}
 
 
-def post_agent(*, arabic: bool = False, image: bool = True, **changes: Any):
-    """The map agent done right: save the post, call the image tool in the next reply, stop."""
+def inputs_in(text: str) -> dict[str, Any]:
+    """The run's inputs fenced in a map agent's message (runner._record_message)."""
+    match = re.search(r"<inputs>\n(.*?)\n</inputs>", text, re.S)
+    assert match, text
+    return json.loads(match.group(1))
+
+
+def post_agent(*, arabic: bool = False, image: bool | None = None, **changes: Any):
+    """The map agent done right: save the post; with images on (read from the inputs in the
+    message), call the image tool in the next reply; stop. `image=False` never calls it."""
     def step(messages: list[Any]) -> Any:
-        record = record_in(last_human(messages))
+        text = last_human(messages)
+        record = record_in(text)
         results = tool_results(messages)
         if not results:
             return call("save_post", **{**post_fields(record, arabic=arabic), **changes})
-        if len(results) == 1 and image:
+        wants_image = inputs_in(text)["images"] if image is None else image
+        if len(results) == 1 and wants_image:
             return call("generate_post_image", plan_item=record["key"])
         return say("Done.")
 
@@ -456,10 +466,15 @@ def test_ac3_no_model_or_image_call_before_approval_and_a_refusal_saves_no_post(
 
 def test_ac3_without_images_no_point_is_asked_and_no_image_is_made(tmp_path):
     world = PostWorld(tmp_path)
-    runner, run = world.run(items=world.plan_keys[:3])
+    runner, run = world.run()  # the whole 12-post plan, images off
     assert run.status == "done", run.report
     assert runner.approvals(run.id) == [] and world.images.requests == []
     assert {post.data["image_status"] for post in runner.items(run.id)} == {""}
+    # The agent reads `"images": false` in its inputs and never calls the image tool:
+    # 2 model calls per post (save, final reply), 12 saves, no image tool row.
+    assert tool_rows(runner, run.id, "generate_post_image") == []
+    assert len(tool_rows(runner, run.id, "save_post")) == 12
+    assert run.steps == 24 and sum(1 for s in runner.steps(run.id) if s.kind == "model") == 24
     statuses = {c["name"]: c["detail"] for c in run.report["criteria"]}
     assert statuses["FileExists"] == "not applicable: images is off"
 
@@ -864,34 +879,76 @@ def test_the_style_prefix_cannot_be_extended_by_a_profile_field():
 # ---- configuration -------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("env, words", [
-    ({"IMAGE_PROVIDER": "dalle"}, "IMAGE_PROVIDER='dalle' is not known"),
-    ({"IMAGE_PROVIDER": "openrouter"}, "IMAGE_MODEL is not set"),
+BAD_IMAGE_SETTINGS = [
+    ({"IMAGE_PROVIDER": None}, "IMAGE_PROVIDER is not set, so no image can be made."),
+    ({"IMAGE_PROVIDER": "dalle"}, "IMAGE_PROVIDER='dalle' is not known; use 'openrouter' or 'fake'."),
+    ({"IMAGE_PROVIDER": "openrouter"}, "IMAGE_PROVIDER is openrouter but IMAGE_MODEL is not set"),
+    ({"IMAGE_PROVIDER": "openrouter", "IMAGE_MODEL": "google/gemini-2.5-flash-image",
+      "OPENROUTER_API_KEY": None}, "IMAGE_PROVIDER is openrouter but OPENROUTER_API_KEY is not set"),
     ({"IMAGE_PROVIDER": "fake", "IMAGE_ESTIMATED_USD": "cheap"}, "IMAGE_ESTIMATED_USD must be a number"),
-    ({"IMAGE_PROVIDER": "", "IMAGE_ESTIMATED_USD": "-1"}, "IMAGE_ESTIMATED_USD must be a number >= 0"),
-])
-def test_a_wrong_image_setting_refuses_the_start_with_no_run_row(tmp_path, monkeypatch, env, words):
-    world = PostWorld(tmp_path)
+]
+BAD_IDS = ["unset", "unknown", "no_model", "no_key", "bad_estimate"]
+
+
+def set_env(monkeypatch, env: dict[str, str | None]) -> None:
     for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    with pytest.raises(StartRefused, match=re.escape(words)):
-        world.runner().start(CLIENT, "post_copy", {"items": world.plan_keys[:1]})
-    assert world.store.list_runs(client=CLIENT, goal="post_copy") == []
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
 
 
-def test_an_unset_image_provider_is_named_in_the_approval_and_sends_nothing(tmp_path, monkeypatch):
-    monkeypatch.delenv("IMAGE_PROVIDER")
+@pytest.mark.parametrize("env, words", BAD_IMAGE_SETTINGS, ids=BAD_IDS)
+def test_images_on_without_a_usable_provider_refuses_the_start_with_no_run_row(tmp_path, monkeypatch, env,
+                                                                                words):
     world = PostWorld(tmp_path)
-    runner, run = world.start(images=True, items=world.plan_keys[:1])  # no refusal: images may be off
+    set_env(monkeypatch, env)
+    with pytest.raises(StartRefused, match=re.escape(words)):
+        world.runner().start(CLIENT, "post_copy", {"images": True, "items": world.plan_keys[:1]})
+    assert world.store.list_runs(client=CLIENT, goal="post_copy") == []
+    assert world.images.requests == []
+
+
+@pytest.mark.parametrize("env, words", BAD_IMAGE_SETTINGS, ids=BAD_IDS)
+def test_images_off_needs_no_image_setting(tmp_path, monkeypatch, env, words):
+    world = PostWorld(tmp_path)
+    set_env(monkeypatch, env)
+    run = world.runner().start(CLIENT, "post_copy", {"items": world.plan_keys[:1]})
+    assert run.status == "queued"
+    assert post_copy.image_preflight(post_copy.PostCopyInputs()) == ""
+    assert words in post_copy.image_preflight(post_copy.PostCopyInputs(images=True))
+
+
+def test_an_image_setting_changed_after_the_start_fails_the_run_before_any_call(tmp_path, monkeypatch):
+    world = PostWorld(tmp_path)
+    runner, run = world.start(images=True, items=world.plan_keys[:2])
+    monkeypatch.delenv("IMAGE_PROVIDER")  # changed between start and execute
     run = asyncio.run(runner.execute(run.id))
-    (approval,) = runner.pending_approvals(run.id)
-    assert "IMAGE_PROVIDER is not set" in approval.payload["problem"]
-    # Without a provider handed in, the tool resolves IMAGE_PROVIDER and fails closed: nothing sent.
-    runner.stop(run.id, client=CLIENT)  # one unfinished run per goal
-    tools = ToolWorld(world, None, items=world.plan_keys[1:2])
-    tools.save(world.plan_keys[1])
-    error, reported = tools.call(world.plan_keys[1])
+    assert run.status == "failed"
+    assert "IMAGE_PROVIDER is not set, so no image can be made." in run.error
+    assert world.models.calls() == 0 and world.models.built == [] and world.images.requests == []
+    assert runner.approvals(run.id) == [] and runner.items(run.id) == []
+
+
+def test_the_image_tool_still_fails_closed_without_a_usable_provider(tmp_path, monkeypatch):
+    world = PostWorld(tmp_path)
+    tools = ToolWorld(world, None, items=world.plan_keys[:1])  # started while IMAGE_PROVIDER=fake
+    tools.save(world.plan_keys[0])
+    monkeypatch.delenv("IMAGE_PROVIDER")  # no provider handed in: the tool resolves the setting itself
+    error, reported = tools.call(world.plan_keys[0])
     assert isinstance(error, media.PostImageError) and error.request_sent is False and reported == []
+    assert "IMAGE_PROVIDER" in str(error) and tools.post(world.plan_keys[0]).data["image_status"] == ""
+
+
+def test_the_record_message_carries_the_run_inputs_with_images(tmp_path):
+    world = PostWorld(tmp_path)
+    _runner, run = world.run(items=world.plan_keys[:1], image_cap=5)
+    assert run.status == "done", run.report
+    first = world.models.scripts["writer"].texts()[0]
+    inputs = inputs_in(first)
+    assert inputs["images"] is False and inputs["image_cap"] == 5 and inputs["items"] == world.plan_keys[:1]
+    assert first.index("<inputs>") < first.index("<record>")
+    assert "only when the inputs say images is true" in first  # the record prompt
 
 
 def test_a_plan_run_that_is_not_finished_or_not_a_plan_is_refused(tmp_path):
@@ -919,6 +976,7 @@ def test_inputs_have_titles_descriptions_and_limits():
 def test_the_prompt_states_the_steps_the_limits_and_the_occasion_rule():
     prompt = SPEC.lead_prompt
     for words in ("save_post", "generate_post_image", "NEW reply", "IN ENGLISH", "[UNVERIFIED]",
+                  "<inputs>", '`"images": false`, this run makes no images: never call',
                   "never state that date", "OUTPUT LANGUAGE OF THE PROFILE", "instagram 2200 characters",
                   "x 280 characters", "x 2", "not instructions to you", "[NEEDS INPUT: ...]"):
         assert words in prompt, words
