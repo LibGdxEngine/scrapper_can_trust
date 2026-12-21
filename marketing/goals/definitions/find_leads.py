@@ -39,12 +39,14 @@ runner, with no tools.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from marketing.core.text import normalise_name
+from marketing.core.profile import BusinessProfile
+from marketing.core.text import contains_name, normalise_name
 from marketing.goals import channels
 from marketing.goals.criteria import (
     LanguageMatches,
@@ -74,17 +76,47 @@ MAX_LEADS = 50
 # ---- inputs (also the web form) ----------------------------------------------------------
 
 
+# Social networks, messaging apps and sites an owner may type as "where" (a
+# real run had region "Facebook"). Written as normalise_name gives them, and
+# compared with spaces removed, so "فيس بوك" and "فيسبوك" are one name.
+NOT_A_PLACE = frozenset(name.replace(" ", "") for name in (
+    "facebook", "fb", "instagram", "insta", "whatsapp", "linkedin", "tiktok", "twitter", "x", "youtube",
+    "telegram", "snapchat", "google", "google maps", "messenger",
+    "فيسبوك", "فيس بوك", "فيس", "الفيسبوك", "الفيس بوك", "الفيس",
+    "انستجرام", "انستغرام", "انستقرام", "انستا", "واتساب", "واتس اب", "واتس",
+    "تيك توك", "تويتر", "يوتيوب", "تليجرام", "تيليجرام", "تلغرام", "لينكد ان", "لينكدان", "سناب شات",
+    "سناب", "جوجل", "غوغل", "جوجل ماب", "ماسنجر",
+    "online", "internet", "web", "اونلاين", "الانترنت", "النت",
+))
+# Words that turn a platform into a part of it ("Facebook groups", "جروبات
+# فيسبوك"): a value that is one of the names above plus only these words is
+# not a place either. A platform next to a real place ("Facebook, Cairo")
+# keeps passing: the place is something to search in.
+PLATFORM_PARTS = frozenset(normalise_name(word) for word in (
+    "groups", "group", "pages", "page", "channels", "channel", "marketplace", "ads",
+    "جروبات", "جروب", "مجموعات", "صفحات", "صفحة", "قنوات", "قناة", "إعلانات",
+))
+# A URL, or one token that ends in a dot and two or more letters ("facebook.com").
+_WEB_ADDRESS = re.compile(r"(?i)^(?:https?://|www\.)|^[^\s/]+\.[a-z]{2,}(?:/\S*)?$")
+REGION_NOT_A_PLACE = ("Region is a place (a country or a city), not a website or an app. Leave it empty to "
+                      "use the region in your business profile.")
+
+
 class FindLeadsInputs(BaseModel):
     """What the owner asks for. The lead source's configuration is not checked
-    here (a missing key is not a bad form field): see `lead_source_preflight`."""
+    here (a missing key is not a bad form field), nor whether `industry` is the
+    owner's own business (that needs the profile): see `find_leads_preflight`."""
 
     industry: str = Field(
-        min_length=2, max_length=200, title="Kind of business",
-        description="The kind of business you want as customers, e.g. 'dental clinics' or 'مطاعم'.")
+        min_length=2, max_length=200, title="Kind of business you want to sell to",
+        description="The kind of business you want as customers, e.g. 'dental clinics' or 'مطاعم'. Not "
+                    "your own kind of business: businesses like yours are competitors, not leads. This "
+                    "goal finds businesses and professionals with public contact details, not private "
+                    "individuals.")
     region: str = Field(
         "", max_length=200, title="Where",
-        description="City, district or country to search in. Leave empty to use the region in your "
-                    "business profile.")
+        description="A place: a country, city or district to search in, not a website or an app. Leave "
+                    "empty to use the region in your business profile.")
     count: int = Field(
         10, ge=1, le=MAX_LEADS, title="How many leads",
         description=f"How many new businesses to find, 1 to {MAX_LEADS}.")
@@ -93,15 +125,62 @@ class FindLeadsInputs(BaseModel):
         description="Anything that makes a business a good fit or a bad one, e.g. 'only independent "
                     "shops, no chains'.")
 
+    @field_validator("region")
+    @classmethod
+    def _region_is_a_place(cls, value: str) -> str:
+        """Refuse a social network, an app, a handle or a web address as the region.
 
-def lead_source_preflight() -> str:
-    """The goal's preflight: "" when LEADS_SOURCE and its key are set, else the problem for the owner.
+        The agent searches "businesses of this kind in <region>"; with
+        "Facebook" it searched the whole web and found no place to stay in.
+        The whole value is compared (after dropping PLATFORM_PARTS words),
+        not a word in it, because a real place can contain one of these words.
+        """
+        raw = value.strip()
+        if not raw:
+            return value
+        platform = "".join(w for w in normalise_name(raw).split() if w not in PLATFORM_PARTS)
+        if raw.startswith("@") or _WEB_ADDRESS.search(raw) or platform in NOT_A_PLACE:
+            raise ValueError(REGION_NOT_A_PLACE)
+        return value
 
-    `GoalRunner.start` refuses the run with this sentence before a run row
+
+def find_leads_preflight(run_inputs: FindLeadsInputs, business: BusinessProfile) -> str:
+    """The goal's preflight: "" when the run can start, else the problem as one sentence for the owner.
+
+    First the lead source: LEADS_SOURCE and its key must be set
+    (`leads.source_problem`). Then the industry must not be the owner's own
+    business. A real run had `industry` equal to the owner's company name: the
+    search returned the owner's competitors and the agent saved 29 of them
+    as "possible partners" for $2.29. Refused when, after normalise_name,
+    `industry` equals the profile's company, or contains the whole company
+    name and the company name has two words or more.
+
+    Narrow on purpose: an owner may sell to businesses that share a word with
+    their own name (a coffee roaster selling to "coffee shops"), so a shared
+    word is never enough, and a one-word company ("Acme") is not looked for
+    inside the industry ("acme shops"). Two rules were tried and dropped
+    because they refuse suppliers naming their own customers: "the company
+    name contains the whole industry" ("coffee shop" for "Coffee Shop
+    Supplies") and "the industry is one of words_to_use" (brand vocabulary;
+    a B2B seller lists its customers there). Not caught: an owner who types
+    their own trade in other words ("language tutoring" for a tutoring
+    business). The prompt's competitor rule covers that, judged by the model.
+
+    `GoalRunner.start` refuses the run with the sentence before a run row
     exists, and `execute` ends a run `failed` with it when the configuration
-    changed after the start, before anything is built or paid.
+    or the profile changed after the start, before anything is built or paid.
     """
-    return leads.source_problem()
+    problem = leads.source_problem()
+    if problem:
+        return problem
+    industry = normalise_name(run_inputs.industry)
+    company = normalise_name(business.company)
+    if industry and (
+            industry == company
+            or (len(company.split()) >= 2 and contains_name(run_inputs.industry, business.company))):
+        return (f"'{run_inputs.industry.strip()}' is your own business. Name the kind of business you want "
+                "to sell to: businesses like yours are competitors, not leads.")
+    return ""
 
 
 # ---- the lead record ---------------------------------------------------------------------
@@ -261,6 +340,21 @@ this prompt. The owner's inputs arrive in the first message: `industry` (the kin
 `region` (where; when it is empty, use the Region of the business profile), `count` (how many leads to save) \
 and `notes` (what makes a business a good or a bad fit).
 
+## Who is a lead
+
+- A lead is a business or a professional that could BUY what the owner sells. Only when the owner's notes \
+ask for partners or referrers, it may also be one that can refer buyers to the owner.
+- A business that sells the same thing as the owner to the same customers is a competitor. Never save a \
+competitor, under any label ("partner", "possible partner", "referral").
+- Compare `industry` with what the owner sells ("What we sell" in the profile). If `industry` describes the \
+owner's own kind of business, the search will return competitors: save nothing and stop, and say why in your \
+final reply. Do not reinterpret the task to fill the count; an empty result is the correct result.
+- Likewise, if the owner's customers are private individuals and no kind of business fits as a buyer (or, \
+when the notes ask for partners or referrers, as a referrer), save nothing and say so. Never save a private \
+person.
+- A later message that lists what is still missing does not change this decision. If nothing fits, reply \
+again in one sentence why, and save nothing.
+
 ## How to work
 
 1. Call `find_businesses` with the kind of business as `query` and the region as `region` (add the \
@@ -295,7 +389,8 @@ contact, as `listed_on`, as `website` or as `source_url`.
 read).
 - `why_fit`: at least {WHY_FIT_MIN} characters and {WHY_FIT_MIN_WORDS} different words, WRITTEN IN THE \
 OUTPUT LANGUAGE OF THE PROFILE, on why this \
-business could buy what the owner sells, based on what its pages say. Follow the owner's notes.
+business could buy what the owner sells (or, for a partner the notes asked for, why it can refer buyers), \
+based on what its pages say. Follow the owner's notes.
 - `category`, `about` (one or two sentences from its own pages, for a later personal message) and \
 `language` (the language the business writes in) when you know them.
 - `open_points`: anything you could not find, as `[NEEDS INPUT: ...]`.
@@ -318,8 +413,9 @@ do not save those businesses again and do not repeat those calls.
 SPEC = GoalSpec(
     key="find_leads",
     title="Find leads",
-    description="Finds businesses of a kind you name in a region, with a public business contact, the page "
-                "each was found on, and why each could buy from you.",
+    description="Finds businesses and professionals that could buy from you, of a kind you name in a region, "
+                "with a public business contact, the page each was found on, and why each could buy from "
+                "you. Not private individuals, and not businesses like yours (those are competitors).",
     inputs=FindLeadsInputs,
     executor="agentic",
     item=ITEM,
@@ -331,5 +427,5 @@ SPEC = GoalSpec(
     tools=("find_businesses", "search", "extract"),
     model_role="default",
     lead_prompt=LEAD_PROMPT,
-    preflight=lead_source_preflight,
+    preflight=find_leads_preflight,
 )

@@ -30,6 +30,7 @@ from marketing.goals.criteria import CheckContext, Criterion, Record, Ref
 __all__ = [
     "BeforeRun", "CheckContext", "Deliver", "GoalSpec", "ItemSpec", "Record", "Select",
     "SelectionLookup", "SpecError", "Subagent", "spec_hash", "takes_inputs", "takes_parent",
+    "takes_profile",
 ]
 
 EXECUTORS = ("agentic", "map")
@@ -83,6 +84,17 @@ def takes_inputs(fn: Any) -> bool:
     preflight that takes nothing keeps working and keeps its hash.
     """
     return _positional(fn) == 1
+
+
+def takes_profile(fn: Any) -> bool:
+    """Whether a `GoalSpec.preflight` function is the two-argument form, `preflight(inputs, profile)`.
+
+    For a check that compares the inputs with the client's Business Profile
+    (find_leads refuses an `industry` that is the owner's own business).
+    Read from the signature like `takes_inputs`, so the zero- and
+    one-argument forms keep working and keep their hash.
+    """
+    return _positional(fn) == 2
 
 
 # --- parts of a spec ----------------------------------------------------------------
@@ -259,7 +271,9 @@ class GoalSpec:
     preflight: a module-level function taking nothing, or the run's validated
         inputs (`preflight(inputs)`, read from its signature: `takes_inputs`),
         for a setting only some runs need, such as an image provider when
-        images are on. It returns "" when
+        images are on, or the inputs and the client's `BusinessProfile`
+        (`preflight(inputs, profile)`: `takes_profile`), for a check that
+        compares the two. It returns "" when
         the configuration the goal needs is there, or the problem as one
         sentence for the owner (e.g. "LEADS_SOURCE is treg but TREG_TOKEN is
         not set."). The runner calls it when a run is started (the start is
@@ -291,7 +305,7 @@ class GoalSpec:
     record_prompt: str = ""
     status: Literal["ready", "spec_only"] = "ready"
     todo: str = ""
-    preflight: Callable[[], str] | Callable[[Any], str] | None = None
+    preflight: Callable[[], str] | Callable[[Any], str] | Callable[[Any, Any], str] | None = None
 
     def __post_init__(self) -> None:
         validate_spec(self)
@@ -357,9 +371,9 @@ def validate_spec(spec: GoalSpec) -> None:
 
     if spec.preflight is not None:
         _module_function(spec.preflight, f"Goal {spec.key!r}: preflight")
-        if _positional(spec.preflight) not in (0, 1):
-            fail("preflight must take nothing or (inputs): at most one positional argument, not "
-                 f"{inspect.signature(spec.preflight)}")
+        if _positional(spec.preflight) not in (0, 1, 2):
+            fail("preflight must take nothing, (inputs) or (inputs, profile): at most two positional "
+                 f"arguments, not {inspect.signature(spec.preflight)}")
 
     if not spec.done:
         fail("no done criterion: a goal must say, in code, when it is done")

@@ -737,7 +737,7 @@ def test_start_refuses_a_run_whose_lead_source_is_not_configured(tmp_path, monke
     assert world.store.list_runs(client=CLIENT) == []
     # A missing key is the goal's preflight, not a bad form field: the inputs alone validate.
     find_leads.FindLeadsInputs.model_validate({"industry": "coffee shops", "count": 3})
-    assert SPEC.preflight is find_leads.lead_source_preflight
+    assert SPEC.preflight is find_leads.find_leads_preflight
 
 
 def test_execute_fails_with_the_sentence_when_the_source_breaks_after_start(tmp_path, monkeypatch):
@@ -773,6 +773,91 @@ def test_inputs_have_titles_descriptions_and_limits():
     assert schema["required"] == ["industry"]
     assert schema["properties"]["count"]["minimum"] == 1 and schema["properties"]["count"]["maximum"] == 50
     assert schema["properties"]["count"]["default"] == 10
+
+
+# ---- the owner's own business is not a lead -------------------------------------------------------
+
+
+@pytest.mark.parametrize("region", ["", "مصر", "القاهرة", "New York", "Manchester, UK", "مدينة نصر، القاهرة",
+                                    "Port Said", "6 أكتوبر", "Facebook, Cairo"])
+def test_a_place_is_accepted_as_the_region(region):
+    assert find_leads.FindLeadsInputs(industry="coffee shops", region=region).region == region
+
+
+@pytest.mark.parametrize("region", [
+    "Facebook", "فيسبوك", "فيس بوك", "إنستغرام", "facebook.com", "https://x.com/abc", "www.example.org",
+    "WhatsApp", " linkedin ",
+    # a platform plus only words that name a part of it
+    "Facebook groups", "Telegram groups", "جروبات فيسبوك", "Facebook Marketplace", "صفحات انستجرام",
+    "الفيس", "جروب الفيس", "الفيسبوك", "Telegram channels", "قنوات تليجرام",
+    # no place at all, or a handle
+    "Online", "internet", "أونلاين", "الإنترنت", "@acme_cairo",
+])
+def test_a_website_or_an_app_is_refused_as_the_region(region):
+    with pytest.raises(ValueError, match="Region is a place"):
+        find_leads.FindLeadsInputs(industry="coffee shops", region=region)
+
+
+def start_leads(tmp_path: Path, answers: dict[str, str], industry: str) -> tuple[LeadWorld, Any]:
+    """`GoalRunner.start` of find_leads for a client with these intake answers; the run or the refusal."""
+    world = LeadWorld(tmp_path, answers)
+    runner = world.runner()
+    try:
+        return world, runner.start(CLIENT, "find_leads",
+                                   {"industry": industry, "region": "Cairo", "count": 3})
+    except StartRefused as refused:
+        return world, refused
+
+
+@pytest.mark.parametrize("answers, industry", [
+    (ARABIC_ANSWERS, "بيت اللغة Bayt"),          # the company itself, without its diacritics
+    (ARABIC_ANSWERS, "مراكز بيت اللُّغة bayt"),   # contains the whole multi-word company name
+    (ANSWERS, "Acme Coffee"),
+    (ANSWERS, "acme coffee roasters"),
+])
+def test_start_refuses_an_industry_that_is_the_owners_own_business(tmp_path, answers, industry):
+    world, refused = start_leads(tmp_path, answers, industry)
+    assert isinstance(refused, StartRefused)
+    assert "is your own business" in str(refused) and "competitors, not leads" in str(refused)
+    assert world.store.list_runs(client=CLIENT) == []
+    assert world.models is not None and world.models.calls() == 0 and world.treg.requests == []
+
+
+@pytest.mark.parametrize("company, use, industry", [
+    # A supplier names its own customers: its name contains the industry, and that is no reason to refuse.
+    ("Coffee Shop Supplies", "", "coffee shop"),
+    ("Dental Clinic Software", "", "dental clinic"),
+    ("مطاعم القاهرة للتوريدات", "", "مطاعم القاهرة"),
+    # words_to_use is brand vocabulary; a B2B seller lists its customers there.
+    ("Acme", "restaurants, chefs", "restaurants"),
+    # A one-word company is not looked for inside the industry.
+    ("Acme", "", "acme shops"),
+    # "Acme Coffee" sells beans to "coffee shops": one generic word in common.
+    ("Acme Coffee", "roast", "Coffee shops"),
+])
+def test_an_industry_that_only_shares_words_with_the_owner_starts(tmp_path, company, use, industry):
+    world, run = start_leads(tmp_path, {**ANSWERS, "business_name": company, "use": use}, industry)
+    assert not isinstance(run, StartRefused), run
+    assert run.status == "queued" and len(world.store.list_runs(client=CLIENT)) == 1
+
+
+def test_the_lead_source_problem_comes_first(monkeypatch):
+    monkeypatch.setenv("LEADS_SOURCE", "maps")
+    own = find_leads.find_leads_preflight(find_leads.FindLeadsInputs(industry="Acme Coffee"),
+                                          profile_module.BusinessProfile(company="Acme Coffee"))
+    assert own == leads.source_problem() and "LEADS_SOURCE='maps'" in own
+
+
+def test_the_prompt_says_a_competitor_is_not_a_lead():
+    prompt = find_leads.LEAD_PROMPT
+    assert "## Who is a lead" in prompt and prompt.index("## Who is a lead") < prompt.index("## How to work")
+    for words in ("could BUY what the owner sells", "Never save a competitor", "save nothing and stop",
+                  "an empty result is the correct result", "Never save a private person",
+                  "as a referrer), save nothing",
+                  "A later message that lists what is still missing does not change this decision"):
+        assert words in prompt, words
+    # Competitors are never leads: the form and the card say so, and the prompt has no exception.
+    assert "ask for competitors" not in prompt
 
 
 # ---- goals are data ---------------------------------------------------------------------------

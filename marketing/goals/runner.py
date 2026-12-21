@@ -107,7 +107,7 @@ from marketing.goals.items import (
 )
 from marketing.goals.ledger import GoalCallRefused, GoalTracker, RunLedger, StepWriter, short
 from marketing.goals.registry import GoalRegistry, default_registry
-from marketing.goals.spec import GoalSpec, spec_hash, takes_inputs
+from marketing.goals.spec import GoalSpec, spec_hash, takes_inputs, takes_profile
 from marketing.providers.llm import ModelSpecError, goal_max_tokens, goal_model, resolve_role
 from marketing.providers.prices import ModelPrice, PriceError, require_price
 from marketing.tools import Toolbox
@@ -207,18 +207,27 @@ def _not_ready(spec: GoalSpec) -> str:
     return f"{spec.title} is not implemented yet. {spec.todo}".strip()
 
 
-def _preflight(spec: GoalSpec, inputs: BaseModel) -> str:
+def _preflight(spec: GoalSpec, inputs: BaseModel, profile: BusinessProfile) -> str:
     """The problem the goal's preflight reports, or "". A preflight that raises is a problem too.
 
     inputs: the run's validated inputs, handed to a preflight written to
     take them (`spec.takes_inputs`): a setting only some runs need, such as
     an image provider when images are on, cannot be judged without them.
+    profile: the client's Business Profile, handed to a preflight written
+    `preflight(inputs, profile)` (`spec.takes_profile`): an input that names
+    the owner's own business cannot be judged without it.
     """
     check: Any = spec.preflight
     if check is None:
         return ""
     try:
-        return short(str((check(inputs) if takes_inputs(check) else check()) or "").strip(), 500)
+        if takes_profile(check):
+            result = check(inputs, profile)
+        elif takes_inputs(check):
+            result = check(inputs)
+        else:
+            result = check()
+        return short(str(result or "").strip(), 500)
     except Exception as exc:
         return short(f"{spec.title} could not check its configuration: {type(exc).__name__}: {exc}", 500)
 
@@ -460,7 +469,7 @@ class GoalRunner:
         if check.missing:
             raise StartRefused(check.message)
         self._prices(spec)
-        problem = _preflight(spec, validated)
+        problem = _preflight(spec, validated, check.profile)
         if problem:
             raise StartRefused(problem)
         upstream = self._spec(spec.requires) if spec.requires else None
@@ -763,7 +772,7 @@ class GoalRunner:
             return self._end(run_id, "failed", error=str(exc))
         # The configuration may have changed since the start: checked again
         # before anything is asked, built or spent.
-        problem = _preflight(spec, inputs)
+        problem = _preflight(spec, inputs, check.profile)
         if problem:
             return self._end(run_id, "failed", error=problem)
         upstream = self._spec(spec.requires) if spec.requires else None

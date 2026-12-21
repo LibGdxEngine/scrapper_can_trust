@@ -133,9 +133,13 @@ cases:
     goal: find_leads
     profile: *ar
     inputs:
-      industry: مراكز دروس خصوصية للأطفال
+      # Nurseries, as referral partners: the profile sells to parents, and
+      # tutoring centres for children would be its competitors, which the
+      # goal never saves.
+      industry: حضانات أطفال
       region: مدينة نصر، القاهرة
       count: 5
+      notes: شركاء إحالة، حضانات ممكن ترشحنا لأولياء الأمور
     expect:
       status: done or not_done
       criteria: [MinItems, ValidContacts, LanguageMatches]
@@ -205,7 +209,7 @@ cases:
     after: ar-leads-social-only
     inputs:
       channels: [whatsapp]
-      ask: احجز حصة تجريبية مجانية لطفلك
+      ask: نقدم حصة تجريبية مجانية لأطفال الحضانة، ممكن نتكلم عن التعاون؟
       deliver: false
     expect:
       status: done

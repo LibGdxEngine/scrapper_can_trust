@@ -8,7 +8,8 @@
 - An approval's payload keeps the order the goal's payload function built it
   in, through the store; the hash does not read the order.
 - `GoalSpec.preflight` may take the run's inputs, for a setting only some
-  runs need.
+  runs need, or the inputs and the business profile, for an input that names
+  the owner's own business.
 - `ItemSpec.file_fields_enabled_by` makes the file fields count for
   "complete" only when a boolean input is on, and the save tool, the map
   executor and delivery read the same rule.
@@ -33,6 +34,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from goal_toys import (
+    ANSWERS,
     CLIENT,
     Models,
     Script,
@@ -51,7 +53,9 @@ from goal_toys import (
     tool_results,
     toy_note_key,
 )
+from marketing.core import profile as profile_module
 from marketing.core import registry as agent_registry
+from marketing.core.workspace import Workspace
 from marketing.goals import gate, guard, outbox
 from marketing.goals.criteria import ExactPerParent, MinItems, inputs
 from marketing.goals.items import StartRefused, files_required, missing_fields
@@ -334,6 +338,56 @@ def test_preflight_that_reads_the_inputs_fails_the_run_at_execute(tmp_path, monk
 
     monkeypatch.setitem(SETTING, "on", True)
     assert go(runner.resume(run.id)).status == "waiting_approval"
+
+
+# ---- a preflight that reads the inputs and the business profile ---------------------------------------
+
+
+OWN_BUSINESS = "That is your own business."
+
+
+def compares_profile(run_inputs, business) -> str:
+    """Refuses while the profile's company is "Blocked Co"; raises for "Boom Co"."""
+    SETTING["seen"].append((type(run_inputs).__name__, type(business).__name__, business.company))
+    if business.company == "Boom Co":
+        raise RuntimeError("the profile check broke")
+    return OWN_BUSINESS if business.company == "Blocked Co" else ""
+
+
+def test_preflight_that_reads_the_profile_refuses_the_start_with_no_run_row(tmp_path, monkeypatch):
+    monkeypatch.setitem(SETTING, "seen", [])
+    world = World(tmp_path, leads_spec(preflight=compares_profile), cards_spec(),
+                  answers={**ANSWERS, "business_name": "Blocked Co"})
+    models = Models(default=Script(*lead_calls("Alpha"), say("done")))
+    runner = world.runner(models)
+    with pytest.raises(StartRefused) as refused:
+        runner.start(CLIENT, "toy_leads", {"count": 1})
+    assert str(refused.value) == OWN_BUSINESS and run_count(world) == 0 and models.calls() == 0
+    assert SETTING["seen"] == [("LeadInputs", "BusinessProfile", "Blocked Co")]
+
+
+def test_preflight_that_reads_the_profile_fails_the_run_when_the_profile_changed(tmp_path, monkeypatch):
+    monkeypatch.setitem(SETTING, "seen", [])
+    world = World(tmp_path, leads_spec(preflight=compares_profile), cards_spec())
+    models = Models(default=Script(*lead_calls("Alpha"), say("done")))
+    runner = world.runner(models)
+    run = runner.start(CLIENT, "toy_leads", {"count": 1, "confirm": True})
+    # The owner edits the profile between the start and the first segment.
+    profile_module.save_profile(world.store, Workspace(CLIENT, world.clients_dir),
+                                {**ANSWERS, "business_name": "Blocked Co"})
+    failed = go(runner.execute(run.id))
+    assert (failed.status, failed.error) == ("failed", OWN_BUSINESS)
+    assert models.calls() == 0 and runner.approvals(run.id) == [] and failed.cost_usd == 0
+
+
+def test_preflight_that_reads_the_profile_and_raises_is_a_reported_problem(tmp_path):
+    world = World(tmp_path, leads_spec(preflight=compares_profile), cards_spec(),
+                  answers={**ANSWERS, "business_name": "Boom Co"})
+    runner = world.runner(Models())
+    with pytest.raises(StartRefused) as refused:
+        runner.start(CLIENT, "toy_leads", {"count": 1})
+    assert "could not check its configuration: RuntimeError: the profile check broke" in str(refused.value)
+    assert run_count(world) == 0
 
 
 # ---- file fields that count only when an input is on ------------------------------------------------

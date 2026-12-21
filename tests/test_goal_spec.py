@@ -35,6 +35,7 @@ from marketing.goals.spec import (
     spec_hash,
     takes_inputs,
     takes_parent,
+    takes_profile,
 )
 from marketing.tools import Toolbox
 
@@ -569,21 +570,28 @@ def toy_preflight_for(run_inputs) -> str:
     return "" if run_inputs.count < 40 else "TOY_BULK is not set."
 
 
-def toy_preflight_two(run_inputs, more) -> str:
+def toy_preflight_two(run_inputs, business) -> str:
     return ""
 
 
-def test_preflight_takes_nothing_or_the_inputs_and_only_the_function_is_hashed():
+def toy_preflight_three(run_inputs, business, more) -> str:
+    return ""
+
+
+def test_preflight_takes_nothing_the_inputs_or_the_profile_and_only_the_function_is_hashed():
     assert not takes_inputs(toy_preflight) and takes_inputs(toy_preflight_for)
+    assert takes_profile(toy_preflight_two) and not takes_inputs(toy_preflight_two)
+    assert not any(takes_profile(fn) for fn in (toy_preflight, toy_preflight_for))
     plain, reading = agentic_spec(preflight=toy_preflight), agentic_spec(preflight=toy_preflight_for)
-    for bad in (toy_preflight_two, toy_payload_any):
-        with pytest.raises(SpecError, match=r"preflight must take nothing or \(inputs\)"):
+    comparing = agentic_spec(preflight=toy_preflight_two)
+    for bad in (toy_preflight_three, toy_payload_any):
+        with pytest.raises(SpecError, match=r"nothing, \(inputs\) or \(inputs, profile\)"):
             agentic_spec(preflight=bad)
     # The form is read from the function: the spec has no field for it, so a
     # zero-argument preflight hashes as it did, and no preflight as before the field existed.
     assert "preflight" not in spec_module._canonical(agentic_spec())
     assert spec_module._canonical(plain)["preflight"] == spec_module._canonical(toy_preflight)
-    assert len({spec_hash(agentic_spec()), spec_hash(plain), spec_hash(reading)}) == 3
+    assert len({spec_hash(agentic_spec()), spec_hash(plain), spec_hash(reading), spec_hash(comparing)}) == 4
 
 
 class PictureMessage(Message):
