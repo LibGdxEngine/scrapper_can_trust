@@ -45,7 +45,13 @@ Money:
   a new request and a new paid image. At most MAX_ATTEMPTS paid requests are
   made per post in a run, whatever the scenes, so a provider that keeps
   returning unusable images cannot be paid for again and again; the owner is
-  shown that upper bound (count x MAX_ATTEMPTS x estimate);
+  shown that upper bound (count x MAX_ATTEMPTS x estimate), which holds at
+  the approved price only. A provider may report more for an image: after
+  the first image charged above the approved price, the run makes no more
+  paid requests (`overcharge`: a marker file written the moment the answer
+  arrives, and the run's step rows), so at most one image goes over, by an
+  amount nobody knows in advance; the posts left without an image fail
+  their image criteria like a post whose image failed;
 - the image cap is held here, not in the prompt: the first `image_cap` plan
   items of the run's frozen selection (its order) get images, a later one
   gets `image_status` "over_cap", an `image_note` saying so, and no request;
@@ -376,6 +382,49 @@ def _existing_image(folder: Path, stem: str) -> Path | None:
 # ---- the tool --------------------------------------------------------------------------
 
 
+PRICE_TOLERANCE = 1e-9
+OVERCHARGE_FILE = "overcharged.json"  # in the run's images folder
+
+
+def _mark_overcharge(folder: Path, plan_item: str, charged: float, agreed: float) -> None:
+    """Record that the provider charged more for one image than the owner approved (first one kept)."""
+    marker = folder / OVERCHARGE_FILE
+    if not marker.is_file():
+        _write(marker, json.dumps({"plan_item": plan_item, "charged_usd": charged,
+                                   "approved_usd": agreed}).encode("utf-8"))
+
+
+def overcharge(store: Store, run_id: int, folder: Path, agreed: float) -> float | None:
+    """What one image of this run cost above the approved per-image price, or None when none did.
+
+    The owner approved "at most count x attempts x price". A provider can
+    report more than the price for an image; after the first such image the
+    run buys no more. Two sources, either one is enough:
+
+    - a marker file in the run's images folder, written by the tool in the
+      same call, right after the provider's answer and before the cost is
+      reported or the image checked, so a crash after that point cannot lose
+      it (a crash in the instant between the answer and the write loses the
+      step row as well: the cost of a call in flight when the process dies
+      is not recorded, as for model calls);
+    - the run's `generate_post_image` step rows, which hold the reported cost
+      the guard charged (written later, by the step writer thread).
+
+    Calls are serialised by the tool's lock, so of several calls in one model
+    reply only the first can be charged above the price: the overrun is one
+    image, of an amount nobody knows in advance.
+    """
+    marker = _read_json(folder / OVERCHARGE_FILE)
+    charged = marker.get("charged_usd")
+    price = float(charged) if isinstance(charged, (int, float)) and not isinstance(charged, bool) else None
+    if price is not None and price > agreed + PRICE_TOLERANCE:
+        return price
+    for step in store.list_steps(run_id):
+        if step.kind == "tool" and step.name == TOOL_NAME and step.cost_usd > agreed + PRICE_TOLERANCE:
+            return float(step.cost_usd)
+    return None
+
+
 def over_cap_note(cap: int) -> str:
     """What a post over the image cap shows instead of an image (record, publish payload)."""
     return f"no image (over the image limit of {cap})"
@@ -479,6 +528,14 @@ def make_post_image(toolbox: Toolbox) -> BaseTool:
             return ("Not generated: the images are not the ones the owner approved: " + "; ".join(changes)
                     + ". Nothing was sent and nothing was charged. Stop. The owner can start a new run, "
                     "which asks about the images again.")
+        agreed = float((approved or {}).get("estimated_usd_per_image") or 0.0)  # approved is set here
+        over = overcharge(store, run_id, folder, agreed)
+        if over is not None:
+            report_cost(0.0)
+            return (f"Not generated: the image provider charged ${over:.4f} for an image the owner approved "
+                    f"at ${agreed:.4f}, so no more images are made in this run. Nothing was sent and nothing "
+                    "was charged. Stop; the owner will see that this post has no image. A new run asks the "
+                    "owner again, with the real price.")
         folder.mkdir(parents=True, exist_ok=True)
         # Counted before the request leaves: a request whose answer is lost
         # (a timeout, a crash) may still have been paid for.
@@ -489,9 +546,14 @@ def make_post_image(toolbox: Toolbox) -> BaseTool:
         except image.MediaProviderError as exc:
             if not exc.request_sent:
                 _write(counter, json.dumps({"plan_item": plan_item, "attempts": attempts}).encode("utf-8"))
+            if exc.cost_usd is not None and exc.cost_usd > agreed + PRICE_TOLERANCE:
+                _mark_overcharge(folder, plan_item, exc.cost_usd, agreed)
             raise PostImageError(f"The image provider failed: {exc}. Do not call again for this post unless "
                                  "the error says nothing was sent.", request_sent=exc.request_sent,
                                  cost_usd=exc.cost_usd) from None
+        if made.cost_usd > agreed + PRICE_TOLERANCE:
+            # Written first, before anything else can fail: from now on this run buys no image.
+            _mark_overcharge(folder, plan_item, made.cost_usd, agreed)
         report_cost(made.cost_usd)  # paid: the provider's figure, else the configured estimate
         info = image_check(made.data)
         if info is None or min(info[1], info[2]) < MIN_SHORT_SIDE:

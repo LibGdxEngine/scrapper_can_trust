@@ -165,8 +165,10 @@ def images_payload(run_inputs: Any, selection: Sequence[Record], owner_profile: 
     left_out = media.left_out_of_style(owner_profile)
     summary = (f"{count} of {len(selection)} posts get an image from {configured['provider']} "
                f"({configured['model']}) at about ${per_image:.2f} each: about ${expected:.2f} expected. "
-               f"At most ${most:.2f}: a post whose image comes back unusable is tried once more, so a post "
-               f"costs at most {media.MAX_ATTEMPTS} paid requests.")
+               f"At most ${most:.2f} at that price: a post whose image comes back unusable is tried once "
+               f"more, so a post costs at most {media.MAX_ATTEMPTS} paid requests. If the provider charges "
+               f"more than ${per_image:.2f} for an image, no further image is made in this run: one image "
+               "can cost more than shown, by an amount that cannot be known in advance.")
     if without:
         summary += (f" {without} post{'s' if without != 1 else ''} get no image (over the image limit of "
                     f"{cap}).")
@@ -183,7 +185,8 @@ def images_payload(run_inputs: Any, selection: Sequence[Record], owner_profile: 
         "estimated_usd_per_image": per_image,
         "max_paid_requests_per_post": media.MAX_ATTEMPTS,
         "estimated_image_cost_usd": expected,
-        "max_image_cost_usd": most,
+        "max_image_cost_usd": most,          # at the price shown
+        "images_above_price_at_most": 1,     # how much above: unknown in advance (see summary)
         "left_out_of_style": left_out,
         "note": "The costs cover the images only; writing the copy uses the run's model budget. Each image "
                 "is checked by code (a complete PNG, JPEG or WebP file, at least 512 px). Images are made "

@@ -318,8 +318,11 @@ def test_ac1_a_map_over_the_plan_items_asks_images_first_and_needs_the_file(tmp_
     assert payload["posts_without_image"] == 4 and payload["left_out_of_style"] == []
     assert payload["summary"] == (
         "8 of 12 posts get an image from openrouter (google/gemini-2.5-flash-image) at about $0.04 each: "
-        "about $0.32 expected. At most $0.64: a post whose image comes back unusable is tried once more, "
-        "so a post costs at most 2 paid requests. 4 posts get no image (over the image limit of 8).")
+        "about $0.32 expected. At most $0.64 at that price: a post whose image comes back unusable is tried "
+        "once more, so a post costs at most 2 paid requests. If the provider charges more than $0.04 for an "
+        "image, no further image is made in this run: one image can cost more than shown, by an amount that "
+        "cannot be known in advance. 4 posts get no image (over the image limit of 8).")
+    assert payload["images_above_price_at_most"] == 1
     assert payload["problem"] == ""
 
     # Complete only when the image exists: a post saved without its image is not settled,
@@ -842,13 +845,13 @@ def test_the_cap_and_one_image_per_post_are_held_by_code(tmp_path):
 
 def test_an_unusable_image_is_charged_once_refused_and_not_kept(tmp_path):
     world = PostWorld(tmp_path)
-    small = RecordingImages(short_side=256, cost=0.03)
+    small = RecordingImages(short_side=256)  # free, as approved: the attempts rule alone
     tools = ToolWorld(world, small, items=world.plan_keys[:1])
     key = world.plan_keys[0]
     tools.save(key)
     error, reported = tools.call(key)
     assert isinstance(error, media.PostImageError) and "256x256 px, under 512 px" in str(error)
-    assert error.request_sent is True and reported == [0.03]  # what it cost, once
+    assert error.request_sent is True and reported == [0.0]  # what it cost, reported once
     assert tools.post(key).data["image_status"] == ""
     assert not list((world.root / "goals" / "post_copy" / str(tools.run.id) / "images").glob("*.png"))
     # A second paid try is allowed, a third is not: a provider that keeps failing is not paid for again.
@@ -991,23 +994,125 @@ def test_d2_the_reservation_per_image_is_the_estimate_the_owner_is_shown(monkeyp
     assert media.configured_image_model()["estimated_usd_per_image"] == 0.07
 
 
+# ---- N1: a provider that charges more than approved gets no second image ------------------------------
+
+
+def overcharging_world(tmp_path, monkeypatch, *, cost: float, items: int = 2, estimate: float = 0.01,
+                       **inputs: Any) -> tuple[PostWorld, Any, list[httpx.Request]]:
+    """The reviewer's case: $0.04 per image approved, a lower estimate later, the provider reports `cost`."""
+    use_openrouter(monkeypatch, "0.04")
+    world = PostWorld(tmp_path)
+    requests: list[httpx.Request] = []
+    tools = ToolWorld(world, openrouter_images(requests, cost=cost, estimated_usd=estimate),
+                      items=world.plan_keys[:items], **inputs)
+    for key in world.plan_keys[:items]:
+        tools.save(key)
+    return world, tools, requests
+
+
+def tool_for(world: PostWorld, run_id: int, provider: Any) -> Any:
+    """A new Toolbox for the same run: what a continuation in a new runner object gets."""
+    toolbox = Toolbox(world.root, services={
+        "store": world.store, "client": CLIENT, "goal": "post_copy", "run_id": run_id,
+        "run_dir": world.root / "goals" / "post_copy" / str(run_id), "image_provider": provider})
+    (tool,) = toolbox.get("generate_post_image")
+    return tool
+
+
+def test_n1_after_an_image_charged_above_the_approved_price_no_more_images_are_bought(tmp_path, monkeypatch):
+    world, tools, requests = overcharging_world(tmp_path, monkeypatch, cost=0.90)
+    first, second = world.plan_keys[:2]
+    answer, reported = tools.call(first)
+    assert answer.startswith("Image saved") and reported == [0.90] and len(requests) == 1
+    answer, reported = tools.call(second)
+    assert reported == [0.0] and len(requests) == 1  # nothing sent, nothing charged
+    assert answer == ("Not generated: the image provider charged $0.9000 for an image the owner approved at "
+                      "$0.0400, so no more images are made in this run. Nothing was sent and nothing was "
+                      "charged. Stop; the owner will see that this post has no image. A new run asks the "
+                      "owner again, with the real price.")
+    assert tools.post(second).data["image_status"] == ""  # like a post whose image failed: not settled
+
+    # A continuation in a new runner object (a new Toolbox, a new lock) still refuses: the marker is on disk.
+    fresh = tool_for(world, tools.run.id, openrouter_images(requests, cost=0.90, estimated_usd=0.01))
+    with collecting() as reported_again:
+        answer = fresh.invoke({"plan_item": second})
+    assert "no more images are made in this run" in answer and reported_again == [0.0] and len(requests) == 1
+
+    # The run's step rows are the second source: without the marker, a tool row above the price refuses too.
+    (world.root / "goals" / "post_copy" / str(tools.run.id) / "images" / media.OVERCHARGE_FILE).unlink()
+    world.store.add_step(tools.run.id, "lead", "tool", media.TOOL_NAME, "Image saved", cost_usd=0.90)
+    answer, reported = tools.call(second)
+    assert "charged $0.9000" in answer and reported == [0.0] and len(requests) == 1
+
+
+def test_n1_parallel_calls_in_one_reply_buy_at_most_one_overcharged_image(tmp_path, monkeypatch):
+    import concurrent.futures
+
+    world, tools, requests = overcharging_world(tmp_path, monkeypatch, cost=0.90, items=3, image_cap=3)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        answers = list(pool.map(lambda key: tools.tool.invoke({"plan_item": key}), world.plan_keys[:3]))
+    assert len(requests) == 1  # the tool's lock: the first call's charge is on disk before the next looks
+    assert sum(a.startswith("Image saved") for a in answers) == 1
+    assert sum("no more images are made in this run" in a for a in answers) == 2
+
+
+@pytest.mark.parametrize("cost", [0.04, 0.03], ids=["equal", "lower"])
+def test_n1_a_reported_cost_at_or_below_the_approved_price_changes_nothing(tmp_path, monkeypatch, cost):
+    world, tools, requests = overcharging_world(tmp_path, monkeypatch, cost=cost)
+    for key in world.plan_keys[:2]:
+        answer, reported = tools.call(key)
+        assert answer.startswith("Image saved") and reported == [cost]
+    assert len(requests) == 2
+    images = world.root / "goals" / "post_copy" / str(tools.run.id) / "images"
+    assert not (images / media.OVERCHARGE_FILE).exists()
+
+
+def test_n1_the_run_does_not_end_done_and_posts_left_without_an_image_are_not_offered(tmp_path, monkeypatch):
+    use_openrouter(monkeypatch, "0.04")
+    world = PostWorld(tmp_path)
+    keys = [world.plan_keys[0], world.plan_keys[2]]  # two Instagram posts: one publish question
+    requests: list[httpx.Request] = []
+    runner = world.runner(image_provider=openrouter_images(requests, cost=0.90, estimated_usd=0.01))
+    run = runner.start(CLIENT, "post_copy", {"images": True, "deliver": True, "items": keys})
+    run = approve_all(runner, asyncio.run(runner.execute(run.id)))
+
+    assert len(requests) == 1  # one image over the price, then no more
+    rows = tool_rows(runner, run.id, "generate_post_image")
+    assert [row.cost_usd for row in rows if row.cost_usd] == [0.90]
+    refusal = "Not generated: the image provider charged $0.9000"
+    assert all(row.summary.startswith(refusal) for row in rows[1:])
+    posts = {post.parent_key: post for post in runner.items(run.id)}
+    imaged = [key for key in keys if posts[key].data["image_status"] == "generated"]
+    left = [key for key in keys if posts[key].data["image_status"] == ""]
+    assert len(imaged) == 1 and len(left) == 1  # the other post did not get "over_cap": it failed its image
+
+    # The post left without an image fails AllowedValues like a failed image; it is not offered.
+    assert run.status == "waiting_approval"
+    (publish,) = runner.pending_approvals(run.id)
+    assert [entry["key"] for entry in publish.payload["items"]] == [f"{imaged[0]}-post"]
+    runner.answer(publish.id, "no", client=CLIENT)
+    run = asyncio.run(runner.resume(run.id))
+    assert run.status == "not_done" and criteria_of(run)["AllowedValues"] == "failed"
+    assert runner.outbox(run.id) == [] and len(requests) == 1
+
+
 # ---- D3: an image belongs to the exact request that made it ------------------------------------------
 
 
 def test_d3_a_changed_scene_is_a_new_paid_image_and_the_same_scene_is_attached_free(tmp_path):
     world = PostWorld(tmp_path)
-    paid = RecordingImages(cost=0.03)
+    paid = RecordingImages()  # free, as approved: a paid request is told apart by paid.requests
     tools = ToolWorld(world, paid, items=world.plan_keys[:1])
     key = world.plan_keys[0]
     first_scene = post_fields(record_of_key(world, key))["image_prompt"]
     tools.save(key)
     answer, reported = tools.call(key)
-    assert answer.startswith("Image saved") and reported == [0.03]
+    assert answer.startswith("Image saved") and reported == [0.0] and len(paid.requests) == 1
     first = dict(tools.post(key).data)
 
     tools.save(key, image_prompt="Two hands holding a warm mug by a rainy window, soft grey light.")
     answer, reported = tools.call(key)
-    assert answer.startswith("Image saved") and reported == [0.03] and len(paid.requests) == 2
+    assert answer.startswith("Image saved") and reported == [0.0] and len(paid.requests) == 2
     second = tools.post(key).data
     assert second["image_path"] != first["image_path"]          # the old image is not attached
     assert "rainy window" in second["image_request"] and "rainy window" not in first["image_request"]
