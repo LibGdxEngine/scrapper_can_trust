@@ -202,6 +202,11 @@ def _input_problems(exc: ValidationError) -> str:
         for error in exc.errors(include_url=False, include_input=False)[:8])
 
 
+def _not_ready(spec: GoalSpec) -> str:
+    """Why a goal that is only specified cannot run: "<title> is not implemented yet. <its work ticket>"."""
+    return f"{spec.title} is not implemented yet. {spec.todo}".strip()
+
+
 def _preflight(spec: GoalSpec, inputs: BaseModel) -> str:
     """The problem the goal's preflight reports, or "". A preflight that raises is a problem too.
 
@@ -396,6 +401,8 @@ class GoalRunner:
         """Why this run cannot be asked about again as it stands, or "" (for redeliver and its preview)."""
         if spec is None or spec_hash(spec) != run.spec_hash:
             return f"The definition of goal {run.goal!r} changed since run {run.id} started; start a new run."
+        if spec.status != "ready":
+            return _not_ready(spec)  # the same gate as `_prepare`: such a run delivers nothing either
         if spec.deliver is None:
             return f"{spec.title} has nothing to send or publish."
         if run.status in ("done", "not_done"):
@@ -443,7 +450,7 @@ class GoalRunner:
         if spec is None:
             raise StartRefused(f"There is no goal {goal_key!r}.")
         if spec.status != "ready":
-            raise StartRefused(f"{spec.title} is not implemented yet. {spec.todo}".strip())
+            raise StartRefused(_not_ready(spec))
         workspace = self._workspace(client)
         try:
             validated = spec.inputs.model_validate(dict(inputs))
@@ -640,9 +647,10 @@ class GoalRunner:
         `waiting_approval` with every approval answered. A run still waiting
         for an answer is returned unchanged. Ends in `done`, `not_done`,
         `waiting_approval`, `failed`, `stopped` or `stale`, and does not raise
-        for any of them: a missing profile, a model without a price, a
-        problem the goal's `preflight` reports and stored inputs that no
-        longer validate all end the run `failed` with the message as `error`.
+        for any of them: a goal that is not `ready`, a missing profile, a
+        model without a price, a problem the goal's `preflight` reports and
+        stored inputs that no longer validate all end the run `failed` with
+        the message as `error`.
         Raises RunStateError for a finished run, LookupError for an unknown one,
         workspace.RunLocked when another segment of this goal is running for the client.
         """
@@ -720,6 +728,16 @@ class GoalRunner:
         if started is None:
             return self._require(run_id)  # stopped between the two reads
         run = started
+
+        if spec.status != "ready":
+            # `start` refuses a goal that is only specified, but a run row can
+            # exist another way (written by hand, by a later bug), and its
+            # spec hash matches. Its prompts were never tested against a
+            # model and its tools may not exist: nothing of it runs. Checked
+            # here, before the delivery branch too, so answers already given
+            # to such a run deliver nothing.
+            self._live.pop(run_id, None)
+            return self._end(run_id, "failed", error=short(_not_ready(spec), 500))
 
         check = profile_for_client(self.store, workspace)
         if check.missing:
