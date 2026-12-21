@@ -274,10 +274,16 @@ def check_context(store: Store, spec: GoalSpec, run: Run, *, inputs: BaseModel, 
     related = {kind: [record_of(item) for item in store.list_items(client=run.client, kind=kind)
                       if not item.deleted and item.run_id != run.id and lookup.counts(item)]
                for kind in sorted(kinds)}
+    # Which of them the owner approved for delivery: the fact a tool reads as
+    # `in_outbox` (marketing/tools/messages.py), from the same call, so a
+    # criterion and a tool cannot disagree about it. Read only when there is
+    # a related record to say it of.
+    related_ids = {record.id for records in related.values() for record in records if record.id is not None}
+    delivered = lookup.delivered() & related_ids if related_ids else frozenset()
     return CheckContext(
         records=[record_of(item) for item in run_items(store, spec, run)],
         selected=list(selected), inputs=inputs, profile=profile, root=root, related=related,
-        earlier_keys=earlier_keys(store, spec, run))
+        earlier_keys=earlier_keys(store, spec, run), delivered=delivered)
 
 
 def evaluate(spec: GoalSpec, ctx: CheckContext) -> list[CriterionResult]:
@@ -307,7 +313,19 @@ class StoreLookup:
         self._client = client
         self._exclude_run = exclude_run
         self._run_status: dict[int, str] = {}
-        self._delivered: set[int] | None = None
+        self._delivered: frozenset[int] | None = None
+
+    def delivered(self) -> frozenset[int]:
+        """Ids of the client's records that have an outbox row, from any run (read once).
+
+        The one place "this record reached the outbox" is read for a rule:
+        `counts` below, the criteria's `CheckContext.delivered`
+        (`check_context`) and the `in_outbox` mark of `read_first_messages`
+        all come from here.
+        """
+        if self._delivered is None:
+            self._delivered = frozenset(row.item_id for row in self._store.list_outbox(client=self._client))
+        return self._delivered
 
     def counts(self, item: Item) -> bool:
         if item.run_id not in self._run_status:
@@ -315,9 +333,7 @@ class StoreLookup:
             self._run_status[item.run_id] = run.status if run else "stale"
         if self._run_status[item.run_id] not in DISCARDED_RUN_STATUSES:
             return True
-        if self._delivered is None:
-            self._delivered = {row.item_id for row in self._store.list_outbox(client=self._client)}
-        return item.id in self._delivered
+        return item.id in self.delivered()
 
     def children(self, kind: str, parent_key: str) -> Sequence[Record]:
         items = self._store.list_items(client=self._client, kind=kind, parent_key=parent_key)

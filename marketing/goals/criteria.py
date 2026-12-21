@@ -95,6 +95,11 @@ class CheckContext:
         parent is the selected record whose key is its parent_key).
     related: other records by kind, for criteria that compare against them
         (each criterion names the kinds it needs in `kinds_needed`).
+    delivered: the ids of the related records that have an outbox row (the
+        owner approved them for delivery), or None when the outbox was not
+        read. None is not "nothing was delivered": a criterion that needs
+        the fact is `not_checked` without it, so a context built without
+        the store can never pass such a rule by default.
     earlier_keys: keys of the same kind stored before this run (client scope).
     root: the client folder, for file checks.
     """
@@ -105,6 +110,7 @@ class CheckContext:
     root: Path | None = None
     related: Mapping[str, Sequence[Record]] = field(default_factory=dict)
     earlier_keys: frozenset[str] = frozenset()
+    delivered: frozenset[int] | None = None
 
     def parent(self, record: Record) -> Record | None:
         if record.parent_key is None:
@@ -441,6 +447,15 @@ class ExactPerReference(Criterion):
     record whose parent is not selected, or has no reference, fails.
     Failing keys are the records' keys and the keys of parents that miss
     records, so a map run tries such a parent again.
+
+    prefer_delivered: when any reference record of a parent is delivered
+        (`ctx.delivered`: it has an outbox row), only the delivered ones are
+        that parent's references. The owner approved the e-mail and refused
+        the WhatsApp message: the refused one was never "sent", so nothing
+        follows it up, and a sequence on WhatsApp fails. A parent with no
+        delivered reference keeps all of them (a lead the owner wrote to by
+        hand). With it on, a context that did not read the outbox
+        (`ctx.delivered` is None) is `not_checked`.
     """
     description: ClassVar[str] = ("Exactly n records per selected record that has a reference record, "
                                   "on its channel.")
@@ -448,6 +463,7 @@ class ExactPerReference(Criterion):
     reference_kind: str
     channel_field: str = "channel"
     exclusion_reason: str = "no_reference"
+    prefer_delivered: bool = False
 
     def kinds_needed(self) -> tuple[str, ...]:
         return (self.reference_kind,)
@@ -456,10 +472,19 @@ class ExactPerReference(Criterion):
         n = int(resolve(self.n, ctx))
         if self.reference_kind not in ctx.related:
             raise Unresolved(f"related records of kind {self.reference_kind!r} were not loaded")
-        referenced: dict[str, set[str]] = defaultdict(set)
+        if self.prefer_delivered and ctx.delivered is None:
+            raise Unresolved(f"which {self.reference_kind} records are in the outbox was not loaded")
+        delivered_ids = ctx.delivered if self.prefer_delivered and ctx.delivered is not None else frozenset()
+        every: dict[str, set[str]] = defaultdict(set)
+        delivered: dict[str, set[str]] = defaultdict(set)
         for ref in ctx.related[self.reference_kind]:
             if ref.parent_key is not None:
-                referenced[ref.parent_key].add(_text(ref.data.get(self.channel_field)))
+                channel = _text(ref.data.get(self.channel_field))
+                every[ref.parent_key].add(channel)
+                if ref.id is not None and ref.id in delivered_ids:
+                    delivered[ref.parent_key].add(channel)
+        # A parent with a delivered reference is followed up only where one was delivered.
+        referenced = {key: delivered.get(key) or found for key, found in every.items()}
         selected = [parent.key for parent in ctx.selected]
         excluded = [key for key in selected if not referenced.get(key)]
         expected = set(selected) - set(excluded)
@@ -479,6 +504,9 @@ class ExactPerReference(Criterion):
                 problems.append(f"{key} has {len(members)}, exactly {n} required")
             elif len(used) != 1:
                 problems.append(f"{key} uses {len(used)} channels ({', '.join(sorted(used))}), one required")
+            elif not used <= referenced[key] and used <= every[key]:
+                problems.append(f"{key} is on {', '.join(sorted(used))}, whose {self.reference_kind} is not "
+                                f"in the outbox (in the outbox: {', '.join(sorted(referenced[key]))})")
             elif not used <= referenced[key]:
                 problems.append(f"{key} is on {', '.join(sorted(used))}, which has no {self.reference_kind}")
             else:

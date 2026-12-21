@@ -51,7 +51,14 @@ from marketing.core.workspace import Workspace
 from marketing.goals import channels, leadbook
 from marketing.goals.criteria import Record, similarity
 from marketing.goals.definitions import find_leads, first_contact, follow_up
-from marketing.goals.items import SaveContext, StartRefused, make_save_tool, resolve_selection
+from marketing.goals.items import (
+    SaveContext,
+    StartRefused,
+    StoreLookup,
+    check_context,
+    make_save_tool,
+    resolve_selection,
+)
 from marketing.goals.registry import GoalRegistry, default_registry
 from marketing.goals.runner import GoalRunner
 from marketing.goals.spec import spec_hash
@@ -854,6 +861,88 @@ def test_no_follow_up_is_offered_on_a_channel_whose_first_message_the_owner_refu
                      if record_in(last_human(m))["key"] == A and tool_results(m)][:1]
     assert read_answer(call_for_a)[0] == "email"
     assert [m["channel"] for m in read_answer(call_for_a)[1]] == ["email"]
+
+
+def _whatsapp_for_a(record, data):
+    """An agent that ignores the channel the tool named for A and writes A's sequence on WhatsApp."""
+    return step_data(record, "whatsapp", data["step"]) if record["key"] == A else data
+
+
+def test_a_model_that_ignores_the_tool_cannot_follow_up_the_channel_the_owner_refused(tmp_path):
+    """The rule is held by a done criterion, not only by what the tool tells the agent: A's e-mail was
+    approved and its WhatsApp message refused, and the model saves A's sequence on WhatsApp anyway."""
+    world = World(tmp_path)
+    world.chain()
+    runner, run = world.run(follow_writer(change=_whatsapp_for_a), deliver=True)
+
+    # The sequence is stored (one record alone shows nothing wrong, so the save tool keeps it) ...
+    assert {(i.item_key, i.data["channel"]) for i in runner.items(run.id) if i.parent_key == A} == {
+        (f"{A}#step-{n}", "whatsapp") for n in (1, 2, 3)}
+    # ... and the criterion names it, and nothing else is wrong with the run.
+    assert {name for name, status in criteria_of(run).items() if status != "passed"} == {"ExactPerReference"}
+    assert criteria_of(run)["ExactPerReference"] == "failed"
+    detail = detail_of(run, "ExactPerReference")
+    assert f"{A} is on whatsapp, whose message is not in the outbox (in the outbox: email)" in detail
+    assert B not in detail and C not in detail
+    # The lead was tried again, told what is wrong.
+    retries = [t for t in world.models.scripts["writer"].texts() if "Not finished yet" in t]
+    assert retries and "in the outbox: email" in retries[0]
+
+    # Nothing of A is offered, on any channel. C was refused too, but has no outbox row (marked contacted
+    # by hand): its WhatsApp sequence follows a first message that counts, and is offered.
+    assert run.status == "waiting_approval", (run.reason, run.error, run.report)
+    pending = runner.pending_approvals(run.id)
+    offered = {(entry["payload"]["channel"], entry["key"].split("#")[0])
+               for approval in pending for entry in approval.payload["items"]}
+    assert offered == {("email", B), ("whatsapp", C)}
+    outcomes = {o.key: o for o in runner.delivery_outcomes(run.id)}
+    assert {(outcomes[f"{A}#step-{n}"].status, outcomes[f"{A}#step-{n}"].reason) for n in (1, 2, 3)} == {
+        ("left_out", "fails ExactPerReference")}
+
+    # The owner approves everything asked: the run does not end `done`, and nothing went out for A.
+    for approval in pending:
+        runner.answer(approval.id, "approve", client=CLIENT)
+    run = asyncio.run(world.runner().resume(run.id))
+    assert (run.status, run.reason) == ("not_done", "criteria")
+    rows = world.sql("SELECT channel, dedupe_key FROM outbox WHERE run_id = ? ORDER BY dedupe_key", run.id)
+    assert [key for _channel, key in rows] == [
+        *(f"follow_up:email:hello@nilebeans.example:{n}" for n in (1, 2, 3)),
+        *(f"follow_up:whatsapp:201005550101:{n}" for n in (1, 2, 3))]
+    assert not any("cafenil" in key or "201001234567" in key for _channel, key in rows)
+    assert runner.redeliverable(run.id, client=CLIENT).possible is False
+
+
+def test_without_delivery_a_sequence_on_the_refused_channel_still_ends_the_run_not_done(tmp_path):
+    world = World(tmp_path)
+    world.chain()
+    _runner, run = world.run(follow_writer(change=_whatsapp_for_a))
+    assert (run.status, run.reason) == ("not_done", "criteria")
+    assert run.report["unmet"][0].startswith("ExactPerReference")
+
+
+def test_criteria_and_tool_read_which_first_messages_are_in_the_outbox_from_one_place(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.chain()
+    runner, run = world.start()
+    messages = {item.item_key: item.id for item in world.store.list_items(client=CLIENT, kind="message")}
+    (tool,) = Toolbox(world.root, services={"store": world.store, "client": CLIENT, "run_id": run.id}).get(
+        messages_tool.TOOL_NAME)
+
+    def context() -> Any:
+        return check_context(world.store, SPEC, world.store.get_run(run.id), inputs=SPEC.inputs(),
+                             profile=None, selected=[], root=world.root)
+
+    ctx = context()
+    # Goal 2's e-mails to A, B and D were approved; every WhatsApp message was refused.
+    assert ctx.delivered == {messages[f"{key}#email"] for key in (A, B, D)}
+    assert {record.id for record in ctx.related["message"]} == set(messages.values())
+    assert tool.invoke({"lead": A}).startswith("Follow up on channel 'email' (allowed: email; no other")
+
+    # One read for both: with it answering "nothing is in the outbox", neither sees a delivered message.
+    monkeypatch.setattr(StoreLookup, "delivered", lambda self: frozenset())
+    assert context().delivered == frozenset()
+    assert tool.invoke({"lead": A}).startswith("Follow up on channel 'email' (allowed: email, whatsapp;")
+    runner.stop(run.id, client=CLIENT)
 
 
 def test_a_first_message_on_a_channel_its_run_did_not_request_is_never_followed_up(tmp_path):

@@ -733,6 +733,51 @@ def test_exact_per_reference_counts_steps_per_lead_with_a_first_message():
     assert run(crit, records=steps("a", "email"), selected=leads, inputs=Inputs()).status == NOT_CHECKED
 
 
+def test_exact_per_reference_follows_up_only_a_delivered_first_message_when_there_is_one():
+    """The owner approved a's e-mail and refused its WhatsApp message; b's messages were never delivered."""
+    def first(key, parent, channel, row_id):
+        return Record(key=key, kind="message", data={"channel": channel}, parent_key=parent, id=row_id)
+
+    def steps(parent, channel):
+        return [rec(f"{parent}#step-{i}", {"channel": channel, "step": i}, parent) for i in (1, 2, 3)]
+
+    leads = [rec("a"), rec("b")]
+    firsts = [first("a#email", "a", "email", 1), first("a#whatsapp", "a", "whatsapp", 2),
+              first("b#email", "b", "email", 3), first("b#whatsapp", "b", "whatsapp", 4)]
+    crit = ExactPerReference(n=3, reference_kind="message", prefer_delivered=True)
+    world = {"selected": leads, "related": {"message": firsts}, "delivered": frozenset({1})}
+
+    assert run(crit, records=[*steps("a", "email"), *steps("b", "whatsapp")], **world).status == PASSED
+    refused = run(crit, records=[*steps("a", "whatsapp"), *steps("b", "whatsapp")], **world)
+    assert refused.status == FAILED
+    assert refused.failing_keys == ("a", "a#step-1", "a#step-2", "a#step-3")
+    assert "a is on whatsapp, whose message is not in the outbox (in the outbox: email)" in refused.detail
+    # a channel with no first message at all keeps its own sentence
+    assert "b is on linkedin, which has no message" in run(
+        crit, records=[*steps("a", "email"), *steps("b", "linkedin")], **world).detail
+    # nothing delivered for anybody: every first message is a reference, as without the parameter
+    nothing = {**world, "delivered": frozenset()}
+    assert run(crit, records=[*steps("a", "whatsapp"), *steps("b", "email")], **nothing).status == PASSED
+    # both of a's delivered: either channel
+    both = {**world, "delivered": frozenset({1, 2})}
+    assert run(crit, records=[*steps("a", "whatsapp"), *steps("b", "email")], **both).status == PASSED
+    # a reference with no row id cannot be a delivered one
+    unsaved = [rec("a#email", {"channel": "email"}, "a", kind="message"), *firsts[1:]]
+    assert run(crit, records=[*steps("a", "whatsapp"), *steps("b", "email")],
+               **{**world, "related": {"message": unsaved}}).status == PASSED
+    # The outbox was not read: not "nothing was delivered", so never a pass.
+    blind = run(crit, records=[*steps("a", "email"), *steps("b", "email")], selected=leads,
+                related={"message": firsts})
+    assert blind.status == NOT_CHECKED and not blind.passed and "outbox was not loaded" in blind.detail
+    # Off (the default), the delivered state changes nothing and need not be there.
+    plain = ExactPerReference(n=3, reference_kind="message")
+    assert plain.prefer_delivered is False
+    records = [*steps("a", "whatsapp"), *steps("b", "email")]
+    assert run(plain, records=records, **world).status == PASSED
+    assert run(plain, records=records, selected=leads, related={"message": firsts}).status == PASSED
+    assert CheckContext(records=[]).delivered is None
+
+
 def test_parent_status_is_the_stored_status_of_the_selected_parent():
     crit = ParentStatus(field="lead_status")
     leads = [rec("a", status="approved_dry_run"), rec("b", status="contacted")]

@@ -26,19 +26,26 @@ written by code from it).
 The first message. A lead's first message on a channel is the `message`
 record with the lead as parent in a run that counts (Goal 2's definition).
 The sequence goes on ONE channel that has one, and which channels may carry
-it is decided by code in the tool: when any first message to the lead is in
-the outbox (the owner approved it), only a channel whose first message is
-in the outbox; a first message the owner refused was never "sent", so
-there is nothing to follow up on that channel. A lead with no outbox row
-(set `contacted` by hand) may be followed up on the channel of any first
-message that counts. Only a first message on a channel its own run
-requested counts here (a model can save a message on another channel; see
-first_contact). The tool names the channel (a message in the outbox first,
-else the first in `channels.MESSAGE_CHANNELS` order) and returns only the
-first messages on the allowed channels. `ExactPerReference` checks that the
-channel has a first message; it cannot check the outbox rule, because the
-criteria's context carries no outbox state for related records (a
-foundation gap): the tool is the one place it is held.
+it is decided by code: when any first message to the lead is in the outbox
+(the owner approved it), only a channel whose first message is in the
+outbox; a first message the owner refused was never "sent", so there is
+nothing to follow up on that channel. A lead with no outbox row (set
+`contacted` by hand) may be followed up on the channel of any first message
+that counts. The rule is held twice, from one read of the outbox
+(`items.StoreLookup.delivered`). The tool names the channel (a message in
+the outbox first, else the first in `channels.MESSAGE_CHANNELS` order) and
+returns only the first messages on the allowed channels: that is what the
+agent is told. `ExactPerReference(prefer_delivered=True)` is what is
+enforced: a model that ignores the tool and saves a sequence on the refused
+channel fails the criterion with its records named, so the lead is tried
+again, the run cannot end `done` on it, and the sequence is never offered
+for delivery.
+
+One rule only the tool holds: a first message on a channel its own run did
+not request does not count there (a model can save a message on another
+channel; see first_contact). The criteria cannot see it, because a related
+record does not carry its run's inputs: a known limit. Such a stray fails
+Goal 2's own `ExactPerParent`, so it never reaches the outbox.
 
 A lead with no first message (its status set to `contacted` by hand, with
 nothing written by Goal 2): it is left out and listed in the
@@ -257,8 +264,10 @@ DONE = (
     # The plan's Done line for M11, clause by clause, in order.
     # Exactly the requested steps per selected lead that has a first message,
     # on that message's channel; leads without one listed as no_first_message.
+    # When a first message to the lead is in the outbox, only on the channel
+    # of one that is (prefer_delivered): a refused message is not followed up.
     ExactPerReference(n=inputs("steps"), reference_kind=MESSAGE_KIND, channel_field="channel",
-                      exclusion_reason="no_first_message"),
+                      exclusion_reason="no_first_message", prefer_delivered=True),
     AllowedValues(field="step", values=inputs("step_numbers"), label="step"),
     # Delays strictly increasing, and the owner's spacing.
     StrictlyIncreasing(field="delay_days", order_field="step"),

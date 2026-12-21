@@ -10,16 +10,20 @@ changes nothing (effect `read`).
 Which first messages count is the rule of `items.StoreLookup`, the same
 rule Goal 2's selection and the follow-up goal's done criteria use: a
 `message` whose parent is the lead, from a run that is not stale, stopped
-or failed, or one that reached the outbox. Two rules are added here, where
-the store can be read (the criteria's context cannot see either):
+or failed, or one that reached the outbox. Two rules are added here:
 
-- a message on a channel its own run did not request does not count (the
-  save tool cannot refuse it when it is saved; see first_contact);
 - when any message to the lead is in the outbox (the owner approved it in
   a dry run), only the channels of messages in the outbox are allowed: a
   message the owner refused was never "sent", so nothing follows it up. A
   lead with no outbox row (marked `contacted` by hand) may be followed up
-  on the channel of any message that counts.
+  on the channel of any message that counts. The tool only tells the
+  agent; the follow-up goal's `ExactPerReference(prefer_delivered=True)`
+  enforces the same rule on what is saved, and both read "in the outbox"
+  from `StoreLookup.delivered()`, so they cannot drift;
+- a message on a channel its own run did not request does not count (the
+  save tool cannot refuse it when it is saved; see first_contact). Only
+  this tool holds that rule: a related record does not carry its run's
+  inputs, so the criteria's context cannot see it (a known limit).
 
 The tool returns only the messages on allowed channels, each marked
 `in_outbox`, and names the channel to follow up on, chosen by code: one
@@ -103,8 +107,10 @@ def make_read_first_messages(toolbox: Toolbox) -> BaseTool:
         if key not in _selected_keys(store, run_id):
             return (f"Not available: {key!r} is not a lead of this run. Use the key of the record you were "
                     "given.")
-        delivered = {row.item_id for row in store.list_outbox(client=client)}
         lookup = StoreLookup(store, client, exclude_run=run_id)
+        # The same read as the criteria's `CheckContext.delivered`, so the tool
+        # and `ExactPerReference(prefer_delivered=True)` cannot disagree.
+        delivered = lookup.delivered()
         runs: dict[int, set[str]] = {}
         found = []
         for item in store.list_items(client=client, kind=MESSAGE_KIND, parent_key=key):
