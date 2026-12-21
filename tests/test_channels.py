@@ -12,6 +12,7 @@ from marketing.goals.channels import (
     domain_label,
     fitting_channel,
     lead_key,
+    public_url_problem,
     validate_contact,
 )
 
@@ -98,6 +99,104 @@ def test_every_contact_needs_its_listing_url_and_a_known_type():
     assert not no_listing and "listed on" in no_listing.reason
     assert not validate_contact("personal_mobile", "+20212345678", LISTED)
     assert set(MESSAGE_TO_CONTACT.values()) <= set(CONTACT_TYPES)
+
+
+@pytest.mark.parametrize("address", [
+    "acmecafe@gmail.com", "acme.cafe@gmail.com", "acme@gmail.com", "acmecafe2020@gmail.com",
+    "acme.cafe.info@gmail.com", "info.acme@gmail.com", "orders_acme@hotmail.com",
+    "contact-acme-cafe@yahoo.com",
+])
+def test_free_mail_that_is_the_business_is_accepted(address):
+    assert validate_contact("email_generic", address, LISTED, "Acme Cafe", "https://acme.com")
+
+
+@pytest.mark.parametrize("address", [
+    "sarah.acme@gmail.com", "acmejohn@gmail.com", "john.acme.cafe@gmail.com", "acme.sarah.info@gmail.com",
+    "cafe@gmail.com", "info@gmail.com",
+])
+def test_free_mail_with_the_name_next_to_other_letters_is_refused(address):
+    verdict = validate_contact("email_generic", address, LISTED, "Acme Cafe", "https://acme.com")
+    assert not verdict and "free-mail" in verdict.reason
+
+
+def test_free_mail_shortening_and_accents_and_country_suffix():
+    # "Café Nil": only cafenil; "cafe" is generic and "nil" too short to stand alone
+    assert validate_contact("email_generic", "cafenil@gmail.com", LISTED, "Café Nil", "")
+    assert not validate_contact("email_generic", "cafe@gmail.com", LISTED, "Café Nil", "")
+    assert not validate_contact("email_generic", "nil@gmail.com", LISTED, "Café Nil", "")
+    # a leading article may be left out; the country suffix of the site may be added
+    assert validate_contact("email_generic", "nilecafe@gmail.com", LISTED, "The Nile Cafe", "")
+    assert validate_contact("email_generic", "acme.eg@gmail.com", LISTED, "Acme", "https://acme.com.eg")
+    assert not validate_contact("email_generic", "acme.eg@gmail.com", LISTED, "Acme", "https://acme.com")
+
+
+def test_arabic_named_business_and_a_latin_free_mail():
+    """Code cannot transliterate كافيه النيل, so only the website's domain ties a Latin mailbox to it."""
+    refused = validate_contact("email_generic", "elnilecafe@gmail.com", LISTED, "كافيه النيل", "")
+    assert not refused and "nothing ties it to the business" in refused.reason
+    assert "Store another contact" in refused.reason
+    other_site = validate_contact("email_generic", "elnilecafe@gmail.com", LISTED, "كافيه النيل",
+                                  "https://cairocafe.com")
+    assert not other_site and "free-mail" in other_site.reason
+    assert validate_contact("email_generic", "elnilecafe@gmail.com", LISTED, "كافيه النيل",
+                            "https://elnilecafe.com")
+    assert validate_contact("email_generic", "info.elnilecafe@gmail.com", LISTED, "كافيه النيل",
+                            "https://www.elnilecafe.com.eg")
+
+
+def test_a_role_address_on_another_domain_is_accepted_on_purpose():
+    """Businesses use group, agency and older domains; a role mailbox reaches the
+    business, and the owner sees it in the delivery approval (see _check_email)."""
+    assert validate_contact("email_generic", "info@other-company.com", LISTED, "Acme", "https://acme.com")
+    assert not validate_contact("email_generic", "john@other-company.com", LISTED, "Acme", "https://acme.com")
+
+
+@pytest.mark.parametrize("number", [
+    "1234567", "0000000000", "+1111111111", "9876543", "0123456789", "7890123", "(987) 654-3210",
+])
+def test_filler_phone_numbers_are_refused(number):
+    verdict = validate_contact("phone_business", number, LISTED)
+    assert not verdict and "repeated digit or a plain run" in verdict.reason
+    assert not validate_contact("whatsapp_business", number, LISTED)
+
+
+@pytest.mark.parametrize("number, ok", [
+    ("123456", False),                 # 6 digits: a short code, not a public line
+    ("1357913", True),                 # 7 digits, not a run: the lower bound
+    ("+20 100 555 0101 235", True),    # 15 digits: the E.164 maximum
+    ("+20 100 555 0101 2357", False),  # 16 digits
+    ("0020 2 1234 5678", True),        # a 00 prefix is dropped like +
+])
+def test_phone_length_bounds(number, ok):
+    assert bool(validate_contact("phone_business", number, LISTED)) is ok
+
+
+@pytest.mark.parametrize("url", [
+    "http://localhost/", "http://shop.localhost/", "http://127.0.0.1/", "http://[::1]/x", "https://10.0.0.5:8080/",
+    "https://intranet/contact", "http://acme.local/", "https://crm.acme.internal/", "http://nas.lan/",
+    "http://router.home.arpa/", "http://0x7f.1/",
+])
+def test_non_public_hosts_are_refused_everywhere(url):
+    assert public_url_problem(url)
+    listed = validate_contact("phone_business", "+20 2 1234 5678", url)
+    assert not listed and "not public" in listed.reason
+    assert not validate_contact("contact_form", url, LISTED)
+    assert not validate_contact("company_page", url, LISTED)
+
+
+@pytest.mark.parametrize("url", [
+    "https://acme.com/contact", "https://www.acme.com.eg/", "https://zamalekroasters.example/contact",
+    "https://x.test/", "https://maps.example.org/acme",
+])
+def test_public_and_documentation_hosts_pass(url):
+    """.example and .test (RFC 2606) are let through: every goal's fixtures use them."""
+    assert public_url_problem(url) == ""
+
+
+def test_public_url_problem_refuses_what_is_not_http():
+    assert public_url_problem("ftp://acme.com/x")
+    assert public_url_problem("acme.com")
+    assert public_url_problem("")
 
 
 # --- channel map -----------------------------------------------------------------

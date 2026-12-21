@@ -606,6 +606,82 @@ def test_save_refuses_a_short_why_fit(tmp_path):
     assert answer.startswith("Not saved") and "why_fit" in answer and "30 characters" in answer
 
 
+@pytest.mark.parametrize("why", [
+    "a" * 40,
+    "good fit good fit good fit good fit good fit",
+    "مقهى مقهى مقهى مقهى مقهى مقهى مقهى",
+    "مَقْهى مقهى مُقهى قهوة قهوة جيد جيد",  # diacritics do not make another word: 3 words
+])
+def test_save_refuses_a_why_fit_without_five_different_words(tmp_path, why):
+    world = LeadWorld(tmp_path)
+    tool, _ = save_tool(world)
+    answer = tool.invoke(lead(why_fit=why))
+    assert answer.startswith("Not saved") and "different word(s)" in answer, answer
+    assert stored(world) == []
+
+
+def test_why_fit_words_counts_distinct_arabic_and_latin_words():
+    assert find_leads.why_fit_words(WHY_EN[0]) >= find_leads.WHY_FIT_MIN_WORDS
+    assert find_leads.why_fit_words("مقهى مستقل يقدم القهوة يوميا ويحتاج حبوبا") == 7
+    assert find_leads.why_fit_words("Fit, fit! FIT 123 -- ...") == 1
+
+
+@pytest.mark.parametrize("field, url", [
+    ("website", "http://localhost:8000/"),
+    ("website", "http://192.168.1.10/"),
+    ("source_url", "http://[::1]/listing"),
+    ("source_url", "https://intranet/leads"),
+    ("source_url", "https://cafe.local/"),
+    ("listed_on", "http://10.0.0.5/contact"),
+    ("contact_form", "https://cafenil.internal/contact"),
+    ("company_page", "http://127.0.0.1/acme"),
+])
+def test_save_refuses_a_non_public_host(tmp_path, field, url):
+    world = LeadWorld(tmp_path)
+    tool, _ = save_tool(world)
+    if field == "listed_on":
+        data = lead(contacts=[{"type": "email_generic", "value": "info@cafenil.example", "listed_on": url}])
+    elif field in ("contact_form", "company_page"):
+        data = lead(contacts=[{"type": field, "value": url, "listed_on": CONTACT_PAGE}])
+    else:
+        data = lead(**{field: url})
+    answer = tool.invoke(data)
+    assert answer.startswith("Not saved") and url.rstrip("/") in answer, answer
+    assert any(words in answer for words in ("IP address", "no public domain", "private or local")), answer
+    assert stored(world) == []
+
+
+@pytest.mark.parametrize("contact, reason", [
+    ({"type": "email_generic", "value": "sarah.cafenil@gmail.com"}, "personal mailbox on a free-mail"),
+    ({"type": "email_generic", "value": "cafeniljohn@gmail.com"}, "personal mailbox on a free-mail"),
+    ({"type": "phone_business", "value": "1234567"}, "plain run of digits"),
+    ({"type": "whatsapp_business", "value": "https://wa.me/0000000000"}, "repeated digit"),
+])
+def test_save_refuses_a_free_mail_person_and_a_filler_phone(tmp_path, contact, reason):
+    world = LeadWorld(tmp_path)
+    tool, _ = save_tool(world)
+    answer = tool.invoke(lead(contacts=[{**contact, "listed_on": CONTACT_PAGE}]))
+    assert answer.startswith("Not saved") and reason in answer, answer
+    assert stored(world) == []
+
+
+def test_save_keeps_a_free_mail_address_that_is_the_business(tmp_path):
+    world = LeadWorld(tmp_path)
+    tool, _ = save_tool(world)
+    contacts = [{"type": "email_generic", "value": "info.cafenil@gmail.com", "listed_on": CONTACT_PAGE}]
+    assert tool.invoke(lead(contacts=contacts)).startswith("Saved")
+
+
+def test_an_arabic_named_lead_with_a_latin_free_mail_is_refused_with_advice(tmp_path):
+    world = LeadWorld(tmp_path)
+    tool, _ = save_tool(world)
+    contacts = [{"type": "email_generic", "value": "elnilecafe@gmail.com", "listed_on": CONTACT_PAGE}]
+    answer = tool.invoke(lead(company="كافيه النيل", website="", contacts=contacts))
+    assert answer.startswith("Not saved") and "nothing ties it to the business" in answer
+    assert "Store another contact" in answer
+    assert stored(world) == []
+
+
 # ---- the tool and its configuration ----------------------------------------------------------
 
 

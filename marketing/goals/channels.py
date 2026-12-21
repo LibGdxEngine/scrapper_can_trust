@@ -12,6 +12,8 @@ criteria and the message goals, so they are constants here):
                    "listed_on": "https://acme.com/contact"}, ...], ...}
 """
 
+import ipaddress
+import itertools
 import re
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -187,20 +189,143 @@ def _phone_digits(value: str) -> str:
     return re.sub(r"[\s().\-/]", "", value.strip()).removeprefix("+").removeprefix("00")
 
 
+# Leading articles a mailbox usually leaves out ("The Nile Cafe" -> nilecafe@).
+_ARTICLES = frozenset({"the", "al", "el", "le", "la", "les", "der", "die", "das"})
+# Role words as they can appear inside a free-mail local part once digits and
+# separators are gone; the few transliterations spelled with digits (7agz, da3m)
+# are left out, because without their digits they are other short words.
+_ROLE_AFFIXES = frozenset(w for w in ROLE_LOCAL_PARTS if w.isalpha())
+# Words that say what kind of business it is, not which one: a mailbox may
+# leave them out ("Acme Coffee Roasters" -> acme@), but they never stand for the
+# business alone (cafe@ is not "Café Nil").
+_GENERIC_NAME_WORDS = frozenset({
+    "cafe", "coffee", "roasters", "roastery", "restaurant", "bakery", "kitchen", "bar", "shop", "store",
+    "salon", "studio", "clinic", "hotel", "house", "center", "centre", "group", "company", "co", "ltd",
+    "llc", "inc", "gmbh", "sarl", "trading", "services",
+})
+# A shortened name must be at least this long, so a word such as "nil" or "bon"
+# alone does not stand for a business; the full name may be 3 letters.
+_MIN_SHORT_NAME = 4
+
+
+def _latin_letters(text: str) -> str:
+    """Lower-case ASCII letters of `text`, accents folded ('Café' -> 'cafe'), all else dropped."""
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(c for c in folded if "a" <= c <= "z")
+
+
+def _mailbox_names(company_name: str, website: str) -> set[str]:
+    """The spellings a free-mail local part may have to stand for the business.
+
+    The company's Latin words run together, after a leading article, whole or
+    with generic words (_GENERIC_NAME_WORDS) dropped from either end ("The Acme
+    Coffee Roasters" -> acmecoffeeroasters, acmecoffee, acme; "Café Nil" ->
+    cafenil only, since "nil" is too short and "cafe" is generic), and the
+    website's domain label. A name with no Latin letters (an Arabic name) gives
+    nothing: code has no transliteration it could trust, so only the domain
+    label can tie a Latin mailbox to such a business.
+    """
+    words = [w for w in (_latin_letters(w) for w in normalise_name(company_name).split()) if w]
+    while len(words) > 1 and words[0] in _ARTICLES:
+        words = words[1:]
+    names = {"".join(words)} if len("".join(words)) >= 3 else set()
+    start, end = 0, len(words)
+    while end - start > 1 and words[end - 1] in _GENERIC_NAME_WORDS:
+        end -= 1
+        names.add("".join(words[start:end]))
+    while end - start > 1 and words[start] in _GENERIC_NAME_WORDS:
+        start += 1
+        names.add("".join(words[start:end]))
+    names = {n for n in names if len(n) >= _MIN_SHORT_NAME or n == "".join(words)}
+    label = _latin_letters(domain_label(website)) if website.strip() else ""
+    if len(label) >= 3:
+        names.add(label)
+    return names
+
+
+def _place_affixes(website: str) -> set[str]:
+    """Place words a free-mail local part may carry: the website's two-letter
+    country suffix (bestbeans.com.eg -> "eg"). The lead's region is not used:
+    the done criterion and the channel map call validate_contact without it, and
+    a rule only the save tool could apply would let a stored lead fail later."""
+    host = normalise_domain(website) if website.strip() else ""
+    tld = host.rsplit(".", 1)[-1] if "." in host else ""
+    return {tld} if len(tld) == 2 and tld.isalpha() else set()
+
+
+def _is_business_mailbox(local: str, company_name: str, website: str) -> bool:
+    """Is a free-mail local part the business itself (see _check_email)?"""
+    names = _mailbox_names(company_name, website)
+    if not names:
+        return False
+    affixes = _ROLE_AFFIXES | _place_affixes(website)
+    seen = {_latin_letters(local)}
+    frontier = set(seen)
+    for _ in range(3):  # a role word and a place word on either side is plenty
+        stripped = set()
+        for text in frontier:
+            for affix in affixes:
+                if text.startswith(affix) and len(text) > len(affix):
+                    stripped.add(text[len(affix):])
+                if text.endswith(affix) and len(text) > len(affix):
+                    stripped.add(text[:-len(affix)])
+        frontier = stripped - seen
+        seen |= stripped
+    return bool(seen & names)
+
+
 def _check_email(value: str, company_name: str, website: str) -> ContactVerdict:
+    """An e-mail contact: a role mailbox or the business's own mailbox, never a person's.
+
+    On the business's own domain: a role local part (info@, sales@, ...) or one
+    that contains the company's name. Such a role address is accepted even when
+    its domain is not the lead's website (info@other-company.com for acme.com):
+    businesses do use a group, agency or older domain, a role mailbox reaches the
+    business and not a person, the page it was listed on is stored with it, and
+    the owner sees the address in the delivery approval before anything is sent.
+    Requiring listed_on to be the lead's own site would refuse the common case of
+    an address found on a Maps or directory listing, which is a larger change
+    than the risk it removes.
+
+    On a free-mail domain (gmail.com, ...) the mailbox is somebody's own unless
+    the local part IS the business. With separators and digits removed and
+    accents folded, it must equal one of _mailbox_names (the company's Latin
+    words whole or without generic words such as cafe / coffee / shop at either
+    end, or the website's domain label),
+    optionally with role words (info, sales, contact, orders, hello, ...) or the
+    website's country suffix before or after it. For "Acme Cafe" (acme.com):
+
+    - accepted: acmecafe@, acme.cafe@, acme@, acmecafe2020@, acme.cafe.info@,
+      info.acme@, orders.acme@; bestbeans.eg@ for a site bestbeans.com.eg.
+    - refused: sarah.acme@, acmejohn@, john.acme.cafe@, info@ (a role word alone
+      names no business), cafe@ (a generic word alone is not the name).
+
+    The name merely appearing next to other letters is not enough: that is how a
+    person's mailbox at the business looks (sarah.acme@gmail.com).
+
+    An Arabic-named business ("كافيه النيل") has no Latin letters code could
+    compare, so a Latin mailbox such as elnilecafe@gmail.com can be tied to it only
+    through the website's domain label (elnilecafe.com). Without that it is
+    refused, and the agent is told to store another contact.
+    """
     value = value.strip().removeprefix("mailto:")
     if not _EMAIL.match(value):
         return _refuse(f"{value!r} is not an e-mail address")
     local, _, domain = value.lower().rpartition("@")
     local = local.split("+", 1)[0]
-    names = [n for n in (_compact(company_name), domain_label(website)) if len(n) >= 3]
-    local_compact = re.sub(r"[^a-z0-9]", "", local)
-    names_company = any(n in local_compact for n in names)
     if normalise_domain(domain) in FREE_MAIL_DOMAINS:
-        if names_company:
+        if _is_business_mailbox(local, company_name, website):
             return _OK
+        if not _mailbox_names(company_name, website):
+            return _refuse(f"{value!r} is on a free-mail domain and nothing ties it to the business: "
+                           "the company name has no Latin letters to compare and no website domain "
+                           "matches it. Store another contact (the business's phone, WhatsApp, page "
+                           "or an address on its own domain)")
         return _refuse(f"{value!r} is a personal mailbox on a free-mail domain: on free mail only an "
-                       "address that names the company is accepted")
+                       "address whose name is the business itself (e.g. acmecafe@, info.acmecafe@) "
+                       "is accepted, not one with a person's name next to it")
+    names = [n for n in (_compact(company_name), domain_label(website)) if len(n) >= 3]
+    names_company = any(n in re.sub(r"[^a-z0-9]", "", local) for n in names)
     first = re.split(r"[._\-0-9]", local, maxsplit=1)[0]
     if local in ROLE_LOCAL_PARTS or first in ROLE_LOCAL_PARTS or names_company:
         return _OK
@@ -208,11 +333,74 @@ def _check_email(value: str, company_name: str, website: str) -> ContactVerdict:
                    "or addresses that name the company are accepted")
 
 
+# E.164: at most 15 digits with the country code. Below 7 digits a number is a
+# short code or an extension, not a line a business publishes for the public.
+MIN_PHONE_DIGITS = 7
+MAX_PHONE_DIGITS = 15
+
+
+def _is_digit_run(digits: str) -> bool:
+    """One repeated digit (0000000), or a plain ascending or descending run
+    (1234567, 0123456789, 9876543; wrapping 9 -> 0 counts): filler, not a number."""
+    steps = {(int(b) - int(a)) % 10 for a, b in itertools.pairwise(digits)}
+    return steps in ({0}, {1}, {9})
+
+
 def _check_phone(value: str) -> ContactVerdict:
+    """Digits after dropping spaces, dots, dashes, brackets, slashes and a leading
+    + or 00: MIN_PHONE_DIGITS to MAX_PHONE_DIGITS of them, and not filler. The
+    filler rule looks at the whole number only: a country code followed by a
+    run (+20 1234567) is not caught, since code cannot tell where a country
+    code ends for every country."""
     digits = _phone_digits(value)
-    if not digits.isdigit() or not 7 <= len(digits) <= 15:
-        return _refuse(f"{value!r} is not a phone number (7 to 15 digits)")
+    if not digits.isdigit() or not MIN_PHONE_DIGITS <= len(digits) <= MAX_PHONE_DIGITS:
+        return _refuse(f"{value!r} is not a phone number ({MIN_PHONE_DIGITS} to {MAX_PHONE_DIGITS} "
+                       "digits, E.164 allows at most 15)")
+    if _is_digit_run(digits):
+        return _refuse(f"{value!r} is one repeated digit or a plain run of digits, not a real number")
     return _OK
+
+
+# Names that never reach the public internet: RFC 6761 / 6762 / 8375 special-use
+# and the private suffixes companies use inside their networks.
+_PRIVATE_SUFFIXES = ("localhost", "local", "internal", "intranet", "lan", "home.arpa",
+                     "localdomain", "corp", "private")
+
+
+def public_url_problem(url: str) -> str:
+    """Why `url` is not a public http(s) web page ("" when it is one).
+
+    Refused: a scheme other than http(s), no host, localhost, an IP address
+    (v4 or v6), a host without a dot, a host whose last label is a number, and
+    the private suffixes in _PRIVATE_SUFFIXES (.local, .internal, .lan, ...).
+    A lead is public business data, so its website, source and the pages its
+    contacts were listed on must be pages anyone can open.
+
+    The documentation names .example and .test (RFC 2606) are let through on
+    purpose: they cannot appear on the real web either, but the test fixtures of
+    every goal use them (zamalekroasters.example, ...) as stand-ins for a real
+    site, and refusing them would make those fixtures invalid leads.
+    """
+    text = (url or "").strip()
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").rstrip(".")
+    except ValueError:
+        return f"{text!r} is not a URL"
+    if parts.scheme not in ("http", "https") or not host:
+        return f"{text!r} is not an http(s) URL"
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return f"{text!r} points at an IP address, not a public web site"
+    labels = host.lower().split(".")
+    if len(labels) < 2 or labels[-1].isdigit():
+        return f"{text!r} has no public domain name ({host!r})"
+    if any(host.lower() == s or host.lower().endswith("." + s) for s in _PRIVATE_SUFFIXES):
+        return f"{text!r} is on a private or local name ({host!r}), not a public web site"
+    return ""
 
 
 def _host_is(host: str, domain: str) -> bool:
@@ -295,6 +483,9 @@ _person_page = person_page  # the name the contact checks have used since the fi
 def _check_company_page(value: str) -> ContactVerdict:
     if not _is_http_url(value):
         return _refuse(f"{value!r} is not an http(s) URL")
+    not_public = public_url_problem(value)
+    if not_public:
+        return _refuse(not_public)
     host = normalise_domain(value)
     segments = [s for s in urlsplit(value).path.lower().split("/") if s]
     if _host_is(host, "linkedin.com"):
@@ -326,6 +517,9 @@ def validate_contact(channel_type: str, value: str, listed_on: str,
         return _refuse("the contact value is empty")
     if not _is_http_url(listed_on or ""):
         return _refuse("a contact needs the public http(s) URL it was listed on")
+    not_public = public_url_problem(listed_on)
+    if not_public:
+        return _refuse(f"the page the contact was listed on is not public: {not_public}")
     for part, url in (("value", value), ("listed_on page", listed_on)):
         person = _person_page(url)
         if person:
@@ -343,7 +537,8 @@ def validate_contact(channel_type: str, value: str, listed_on: str,
     if channel_type == "contact_form":
         if not _is_http_url(value):
             return _refuse(f"{value!r} is not an http(s) URL of a contact form")
-        return _OK
+        not_public = public_url_problem(value)
+        return _refuse(not_public) if not_public else _OK
     return _check_company_page(value)
 
 

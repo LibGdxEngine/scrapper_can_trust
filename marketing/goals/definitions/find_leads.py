@@ -8,8 +8,10 @@ not in the prompt:
 - the Lead model refuses a record with a contact that fails
   `channels.validate_contact` (a personal mailbox, a person's page, a contact
   with no listing URL, an unknown contact type), a website or source that is
-  a person's page (`channels.person_page`), a source that is not an http(s)
-  URL, and a `why_fit` under 30 characters;
+  a person's page (`channels.person_page`), a website or source that is not
+  a public http(s) URL (`channels.public_url_problem`: localhost, an IP
+  address, a single-label or private name), and a `why_fit` under 30
+  characters or with fewer than 5 different words;
 - the key is `channels.lead_key(website, company, region)`, the save tool
   refuses a key an earlier run stored and never brings back a lead the owner
   deleted (goals/items.py);
@@ -42,6 +44,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from marketing.core.text import normalise_name
 from marketing.goals import channels
 from marketing.goals.criteria import (
     LanguageMatches,
@@ -59,6 +62,12 @@ from marketing.goals.spec import GoalSpec, ItemSpec
 from marketing.tools import leads
 
 WHY_FIT_MIN = 30   # characters, after trimming (plan, M8 "Done")
+# Distinct words in why_fit. 30 characters alone pass "aaaa..." or one word
+# repeated; the shortest real reason names what the business is or does and
+# what it needs ("café serves espresso daily, needs beans"), which takes about
+# five different words in English or Arabic. More would refuse short but true
+# reasons; fewer lets "good fit good fit" through.
+WHY_FIT_MIN_WORDS = 5
 MAX_LEADS = 50
 
 
@@ -134,8 +143,9 @@ class Lead(BaseModel):
                     "find_businesses, or a page you read).")
     why_fit: str = Field(
         min_length=WHY_FIT_MIN, max_length=1000,
-        description=f"At least {WHY_FIT_MIN} characters, in the profile's output language: why this "
-                    "business could buy what the owner sells, from what its pages say.")
+        description=f"At least {WHY_FIT_MIN} characters and {WHY_FIT_MIN_WORDS} different words, in the "
+                    "profile's output language: why this business could buy what the owner sells, from "
+                    "what its pages say.")
     category: str = Field("", max_length=200, description="What kind of business it is.")
     about: str = Field(
         "", max_length=600,
@@ -157,6 +167,10 @@ class Lead(BaseModel):
             if not is_http_url(url):
                 problems.append(f"{name} {url!r} is not an http(s) URL")
                 continue
+            not_public = channels.public_url_problem(url)
+            if not_public:
+                problems.append(f"{name}: {not_public}")
+                continue
             person = channels.person_page(url)
             if person:
                 problems.append(f"{name} {url!r} is {person}; a lead is a business, never a person's page")
@@ -166,10 +180,20 @@ class Lead(BaseModel):
             if not verdict:
                 problems.append(f"contacts[{index}] ({contact.type} {contact.value!r}) refused: "
                                 f"{verdict.reason}")
+        words = why_fit_words(self.why_fit)
+        if words < WHY_FIT_MIN_WORDS:
+            problems.append(f"why_fit has {words} different word(s); write at least {WHY_FIT_MIN_WORDS} "
+                            "different words that say why this business fits")
         if problems:
             raise ValueError("; ".join(problems) + ". Remove or replace what is refused and save again; only "
                              "public business data is stored.")
         return self
+
+
+def why_fit_words(text: str) -> int:
+    """Distinct words of `text` after normalise_name (Arabic-aware: diacritics,
+    alef and ta marbuta forms unified), counting only tokens with a letter."""
+    return len({w for w in normalise_name(text).split() if any(c.isalpha() for c in w)})
 
 
 def lead_key_of(data: Mapping[str, Any]) -> str:
@@ -257,8 +281,10 @@ page) when it has no site; empty when it has neither.
 - `contacts`: at least one PUBLIC BUSINESS contact, each with `type`, `value` and `listed_on` (the http(s) \
 address of the page where you saw it). Allowed types:
   - `email_generic`: a role mailbox such as info@, contact@, sales@, booking@, or an address that names the \
-company. Never a person's mailbox (firstname@, firstname.lastname@), never a personal address on gmail, \
-hotmail and the like unless it names the company.
+company. Never a person's mailbox (firstname@, firstname.lastname@). On gmail, hotmail and the like \
+only an address whose name IS the business (acmecafe@, info.acmecafe@), never one with a person's name in \
+it; for a business with an Arabic name such an address is accepted only when it matches its website's \
+domain, so store another contact instead.
   - `phone_business`: a phone number shown in the business's listing or on its own site.
   - `whatsapp_business`: a WhatsApp number or wa.me link the business publishes for customers.
   - `contact_form`: the URL of the contact form on its site.
@@ -267,7 +293,8 @@ hotmail and the like unless it names the company.
 contact, as `listed_on`, as `website` or as `source_url`.
 - `source_url`: the page you found the business on (the `listing_url` of `find_businesses`, or the page you \
 read).
-- `why_fit`: at least {WHY_FIT_MIN} characters, WRITTEN IN THE OUTPUT LANGUAGE OF THE PROFILE, on why this \
+- `why_fit`: at least {WHY_FIT_MIN} characters and {WHY_FIT_MIN_WORDS} different words, WRITTEN IN THE \
+OUTPUT LANGUAGE OF THE PROFILE, on why this \
 business could buy what the owner sells, based on what its pages say. Follow the owner's notes.
 - `category`, `about` (one or two sentences from its own pages, for a later personal message) and \
 `language` (the language the business writes in) when you know them.
