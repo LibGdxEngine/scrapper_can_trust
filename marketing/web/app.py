@@ -29,6 +29,7 @@ from marketing.core.store import Store
 from marketing.core.workspace import read_brand
 from marketing.goals.runner import GoalRunner
 from marketing.web import auth, goal_forms
+from marketing.web import jobs as agent_jobs
 from marketing.web.db import DB_PATH, Database
 from marketing.web.goal_jobs import SEGMENT_MINUTES, GoalJobs
 from marketing.web.goal_routes import BUSY, add_goal_routes
@@ -268,6 +269,9 @@ def create_app(*, db_path: Path = DB_PATH, clients_dir: Path | None = None,
                                      "Please try again later.")
         if request.app.state.goal_jobs.busy(client_for(session["user_id"])):
             raise HTTPException(429, BUSY)  # an executing goal segment is the account's active run
+        # JobManager.start counts agent runs only; executing goal segments are active work too.
+        if jobs.active_count() + request.app.state.goal_jobs.count() >= agent_jobs.MAX_ACTIVE_RUNS:
+            raise HTTPException(429, "The service is busy right now. Please try again in a few minutes.")
         try:
             run_id = jobs.start(session["user_id"], agent, message)
         except RunRefused as exc:

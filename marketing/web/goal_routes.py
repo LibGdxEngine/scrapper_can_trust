@@ -14,7 +14,8 @@ Rules this module adds on top of the runner's:
 - a goal run counts toward the account's daily run limit and the service's
   daily spend cap like an agent run; while a segment is executing it is the
   account's one active run, while parked or interrupted it is not; an
-  account holds at most MAX_UNFINISHED unfinished goal runs;
+  account holds at most MAX_UNFINISHED open goal runs (every run it can still
+  continue, `gate.OPEN_STATUSES`: a failed run counts, since it can be resumed);
 - answering an approval records the answer and nothing else; Resume starts
   the next segment (see goal_jobs.py);
 - downloads are served only from the run's export folder, by the fixed
@@ -31,18 +32,19 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 from marketing.core.profile import profile_for_client
-from marketing.core.store import UNFINISHED_STATUSES, Run, UnfinishedRunExists
+from marketing.core.store import Run, UnfinishedRunExists
 from marketing.core.workspace import RunLocked, Workspace
 from marketing.goals import leadbook
 from marketing.goals.gate import OPEN_STATUSES, ApprovalError, DeliveryRefused, max_budget_usd
 from marketing.goals.items import StartRefused
 from marketing.goals.runner import GoalRunner
 from marketing.goals.spec import GoalSpec
+from marketing.web import jobs as agent_jobs
 from marketing.web.goal_forms import args_text, cell, direction, form_fields, initial_values, parse_form
 from marketing.web.goal_jobs import GoalJobs, GoalRefused
-from marketing.web.jobs import ACTIVE, MAX_ACTIVE_RUNS, client_for
+from marketing.web.jobs import ACTIVE, client_for
 
-MAX_UNFINISHED = 5       # unfinished goal runs one account may hold (parked ones included)
+MAX_UNFINISHED = 5       # open goal runs one account may hold (parked, interrupted and failed included)
 RUNS_LISTED = 30
 DOWNLOADS = {"output.csv": "csv", "output.json": "json", "output.md": "markdown"}
 MEDIA_TYPES = {"output.csv": "text/csv; charset=utf-8", "output.json": "application/json",
@@ -121,7 +123,8 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
         """(status code, message) when a segment cannot start now, else (0, "")."""
         if busy(request, user_id, client):
             return 429, BUSY
-        if request.app.state.jobs.active_count() + goal_jobs(request).count() >= MAX_ACTIVE_RUNS:
+        # Read from the module at call time, like JobManager.start does.
+        if request.app.state.jobs.active_count() + goal_jobs(request).count() >= agent_jobs.MAX_ACTIVE_RUNS:
             return 429, "The service is busy right now. Please try again in a few minutes."
         if over_daily_cap(extra_usd):
             return 503, "The service has reached its daily capacity. Please try again later."
@@ -182,10 +185,13 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
         if runs_left(user_id) <= 0:
             return refuse(429, "You have used today's runs (goal runs and agent runs count together). "
                                "Please try again later.")
-        unfinished = store.list_runs(client=client, statuses=UNFINISHED_STATUSES)
-        if len(unfinished) >= MAX_UNFINISHED:
-            return refuse(429, f"You have {len(unfinished)} unfinished goal runs; at most {MAX_UNFINISHED} "
-                               "are allowed. Finish or stop one of them first.")
+        # Every run the owner can still continue counts, a failed one too:
+        # otherwise failed runs pile up while new ones keep being opened.
+        open_runs = store.list_runs(client=client, statuses=OPEN_STATUSES)
+        if len(open_runs) >= MAX_UNFINISHED:
+            return refuse(429, f"You have {len(open_runs)} goal runs that are not finished (waiting, "
+                               f"interrupted or failed); at most {MAX_UNFINISHED} are allowed. Finish or "
+                               "stop one of them first: they are listed on the Goals page (/goals).")
         code, message = segment_refusal(request, user_id, client, min(spec.budget_usd, max_budget_usd()))
         if code:
             return refuse(code, message)

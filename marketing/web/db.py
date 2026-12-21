@@ -128,6 +128,7 @@ class Database:
 
     @staticmethod
     def _has_goal_runs(db) -> bool:
+        # goal_runs and goal_steps come from the same migration file.
         return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'goal_runs'"
                           ).fetchone() is not None
 
@@ -142,13 +143,19 @@ class Database:
             return count
 
     def spend_since(self, since: float) -> float:
-        """Recorded cost of every account's runs since `since`: finished agent runs, and goal
-        runs (whose cost is recorded as they go, so an executing one counts what it spent)."""
+        """Recorded cost of every account's runs since `since`: finished agent runs, and every
+        goal step written since then.
+
+        Goal spend is counted by when it was spent (`goal_steps.at`, stamped
+        by Store.add_step when the step is written), not by when its run was
+        created: a run created days ago and resumed today spends today, and
+        counting it by `goal_runs.created_at` would leave that outside the cap.
+        """
         with self.connect() as db:
             total = db.execute("SELECT COALESCE(SUM(cost), 0) FROM runs WHERE created_at >= ?",
                                (since,)).fetchone()[0]
             if self._has_goal_runs(db):
-                total += db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM goal_runs WHERE created_at >= ?",
+                total += db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM goal_steps WHERE at >= ?",
                                     (since,)).fetchone()[0]
             return total
 

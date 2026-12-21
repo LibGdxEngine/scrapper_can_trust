@@ -32,7 +32,7 @@ from marketing.web import jobs as web_jobs
 from marketing.web.app import create_app
 from marketing.web.db import Database
 from test_goal_find_leads import WHY_AR, FakeTavily, FakeTreg, full_script
-from test_web import FakeAgent, csrf_of, sign_up
+from test_web import FakeAgent, csrf_of, sign_up, wait_for
 
 PASSWORD = "correct horse battery"
 POSTS = ("Spring menu", "Cold brew", "Latte art")
@@ -659,6 +659,107 @@ def test_daily_run_limit_and_spend_cap_count_goal_runs(tmp_path, monkeypatch):
         monkeypatch.setattr(web_app, "DAILY_USD", 2.6)
         response = start_goal(client, "toy_posts", {"count": "1"}, status=503)  # 2.5 + its $1 budget
         assert "daily capacity" in response.text
+
+
+def test_the_spend_cap_counts_goal_spend_by_when_it_was_spent(tmp_path, monkeypatch):
+    """A run created days ago and resumed today spends today: its steps count, its creation time does not."""
+    monkeypatch.setattr(web_app, "RUNS_PER_DAY", 50)
+    monkeypatch.setattr(web_app, "DAILY_USD", 2.6)
+    web = Web(tmp_path)
+    old = web.store.create_run("user9", "toy_posts", "x", {}, max_steps=5, budget_usd=5.0)
+    step = web.store.add_step(old.id, "lead", "model", "m", "a call today", cost_usd=2.5)
+    three_days = time.time() - 3 * 86400
+    db = sqlite3.connect(web.db_path)
+    try:
+        db.execute("UPDATE goal_runs SET created_at = ? WHERE id = ?", (three_days, old.id))
+        db.commit()
+    finally:
+        db.close()
+    with TestClient(web.app()) as client:
+        sign_up(client)
+        web.profile()
+        response = start_goal(client, "toy_posts", {"count": "1"}, status=503)  # 2.5 today + $1 budget
+        assert "daily capacity" in response.text
+        db = sqlite3.connect(web.db_path)
+        try:  # the same $2.50, spent two days ago: outside the 24-hour window
+            db.execute("UPDATE goal_steps SET at = ? WHERE id = ?", (time.time() - 2 * 86400, step.id))
+            db.commit()
+        finally:
+            db.close()
+        run_id = run_id_of(start_goal(client, "toy_posts", {"count": "1"}))
+        settled(client, run_id)
+    assert Database(web.db_path).spend_since(time.time() - 86400) < 0.1
+
+
+def test_failed_runs_count_toward_the_open_run_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(web_app, "RUNS_PER_DAY", 50)
+    web = Web(tmp_path)
+    ids = []
+    for index in range(5):
+        run = web.store.create_run("user1", f"other_goal_{index}", "x", {}, max_steps=5, budget_usd=1.0)
+        web.store.update_run(run.id, status="failed", error="boom")
+        ids.append(run.id)
+    with TestClient(web.app()) as client:
+        sign_up(client)
+        web.profile()
+        response = start_goal(client, "toy_posts", {"count": "1"}, status=429)
+        assert "at most 5" in response.text and "stop one of them" in response.text
+        assert 'href="/goals"' in response.text or "(/goals)" in response.text
+        assert press(client, ids[0], "stop").status_code == 303
+        assert web.store.get_run(ids[0]).status == "stopped"
+        run_id = run_id_of(start_goal(client, "toy_posts", {"count": "1"}))
+        settled(client, run_id)
+
+
+def test_the_server_wide_active_limit_counts_goal_segments_and_agent_runs_together(tmp_path, monkeypatch):
+    monkeypatch.setattr(web_jobs, "MAX_ACTIVE_RUNS", 1)
+    gate = threading.Event()
+
+    def held(messages: Any) -> Any:
+        gate.wait(20)
+        return say("done waiting")
+
+    web = Web(tmp_path, script=Script(held))
+    with TestClient(web.app()) as client:
+        sign_up(client, email="a@example.com")
+        web.profile(1)
+        owner_a = dict(client.cookies)
+        run_id = run_id_of(start_goal(client, "toy_posts", {"count": "1"}))
+        client.cookies.clear()
+        sign_up(client, email="b@example.com")
+        web.profile(2)
+        owner_b = dict(client.cookies)
+        try:
+            assert status_of_as(client, owner_a, run_id)["executing"]
+            response = start_agent(client)  # B's agent run: the one slot is A's goal segment
+            assert response.status_code == 429 and "busy right now" in response.text
+        finally:
+            gate.set()
+        client.cookies.update(owner_a)
+        settled(client, run_id)
+
+        client.cookies.clear()
+        client.cookies.update(owner_b)
+        agent = start_agent(client)
+        assert agent.status_code == 303
+        agent_id = int(agent.headers["location"].rsplit("/", 1)[1])
+        wait_for(client, agent_id, lambda d: d["status"] == "waiting")  # active: it waits for an answer
+        client.cookies.clear()
+        client.cookies.update(owner_a)
+        response = start_goal(client, "find_leads", {"industry": "coffee shops"}, status=429)
+        assert "busy right now" in response.text
+
+
+def status_of_as(client: TestClient, cookies: dict[str, str], run_id: int) -> dict[str, Any]:
+    """The run's status read with another account's session, which is then put back."""
+    saved = dict(client.cookies)
+    client.cookies.clear()
+    client.cookies.update(cookies)
+    try:
+        return status_of(client, run_id)
+    finally:
+        client.cookies.clear()
+        client.cookies.update(saved)
 
 
 def test_database_runs_and_spend_since_include_goal_runs(tmp_path):
