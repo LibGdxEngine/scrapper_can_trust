@@ -1,0 +1,20 @@
+.question {
+  display: grid;
+  justify-items: start;
+  gap: 1rem;
+  padding: 1.5rem;
+  border-inline-start: 6px solid var(--mark);
+  background: var(--mark-wash);
+}
+
+.log {
+  max-height: 22rem;
+  margin: 0;
+  padding: 1rem;
+  overflow: auto;
+  border-radius: 10px;
+  background: var(--wash);
+  font: 400 0.8125rem / 1.6 ui-monospace, Consolas, monospace;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}

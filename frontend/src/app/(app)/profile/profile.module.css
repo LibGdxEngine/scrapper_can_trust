@@ -1,0 +1,32 @@
+.section {
+  display: grid;
+  grid-template-columns: 14rem minmax(0, 1fr);
+  gap: 1rem 2.5rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--line);
+}
+
+.section > div {
+  gap: 1.5rem;
+}
+
+.save {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  gap: 0.75rem;
+  justify-items: start;
+  padding-block: 1rem;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+
+@media (max-width: 56rem) {
+  .section {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .save {
+    bottom: calc(4.05rem + env(safe-area-inset-bottom));
+  }
+}

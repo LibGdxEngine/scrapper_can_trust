@@ -1,0 +1,177 @@
+/* What waits for the owner. */
+.turn {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  padding: 1.5rem;
+  border-inline-start: 6px solid var(--mark);
+  background: var(--mark-wash);
+}
+
+.turn h2 {
+  max-width: 60ch;
+  line-height: 1.35;
+}
+
+.drafts {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.drafts > li {
+  display: grid;
+  gap: 0.9rem;
+  padding: 1rem 1.15rem 1.15rem;
+  border: 1px solid var(--mark-line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.drafts > li[data-ticked="false"] > div {
+  opacity: 0.55;
+}
+
+.pick {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.envelope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.5rem;
+}
+
+.envelope > div {
+  display: flex;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.envelope dt {
+  color: var(--muted);
+}
+
+.envelope dd {
+  min-width: 0;
+}
+
+.records > li {
+  border-top: 1px solid var(--line);
+}
+
+.records > li:last-child {
+  border-bottom: 1px solid var(--line);
+}
+
+.record > summary {
+  display: grid;
+  gap: 0.15rem;
+  padding-block: 0.9rem;
+  cursor: pointer;
+  list-style: none;
+}
+
+.record > summary::-webkit-details-marker {
+  display: none;
+}
+
+.record > summary:hover strong {
+  color: var(--pen);
+}
+
+.headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem 1rem;
+  overflow-wrap: anywhere;
+}
+
+.preview {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.record[open] .preview {
+  display: none;
+}
+
+.fields {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.record .fields {
+  padding-block: 0.25rem 1.5rem;
+}
+
+.fields > div {
+  display: grid;
+  grid-template-columns: 10rem minmax(0, 1fr);
+  gap: 0.15rem 1.5rem;
+}
+
+.fields dt {
+  color: var(--muted);
+}
+
+[dir="rtl"] .fields dt {
+  text-align: right;
+}
+
+.fields ul {
+  padding-inline-start: 1.1rem;
+}
+
+.lines > li {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 2fr) minmax(0, 4fr);
+  gap: 0.1rem 1.5rem;
+  padding-block: 0.65rem;
+  border-top: 1px solid var(--line);
+}
+
+.log > summary {
+  color: var(--pen);
+  cursor: pointer;
+}
+
+.log ol {
+  margin-top: 1rem;
+  padding: 0;
+  font-size: var(--text-s);
+  list-style: none;
+}
+
+.log li {
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr) auto;
+  gap: 0.75rem;
+  padding-block: 0.6rem;
+  border-top: 1px solid var(--line);
+}
+
+.log code {
+  display: block;
+  max-height: 6rem;
+  margin-top: 0.25rem;
+  overflow: auto;
+  color: var(--muted);
+}
+
+@media (max-width: 44rem) {
+  .turn {
+    padding: 1.25rem 1rem;
+  }
+
+  .fields > div,
+  .lines > li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

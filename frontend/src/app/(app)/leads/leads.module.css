@@ -1,0 +1,52 @@
+.lead {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 5fr) 13.5rem;
+  gap: 0.5rem 2rem;
+  align-items: start;
+  padding-block: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.company {
+  font-size: var(--text-m);
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: grid;
+  justify-items: start;
+  gap: 0.5rem;
+  grid-row: span 2;
+}
+
+.status {
+  display: grid;
+  gap: 0.5rem;
+  width: 100%;
+}
+
+.source {
+  grid-column: 1 / 3;
+}
+
+@media (max-width: 44rem) {
+  .lead {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .actions {
+    grid-template-columns: 13.5rem auto;
+    align-items: baseline;
+    grid-row: auto;
+    order: 1;
+  }
+
+  .source {
+    grid-column: 1;
+  }
+}
+
+.contacts {
+  display: grid;
+  gap: 0.25rem;
+}

@@ -1,0 +1,48 @@
+.status {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.you {
+  font-weight: 500;
+}
+
+.status[data-tone="working"] {
+  color: var(--pen);
+}
+
+.status[data-tone="working"] .dot {
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.status[data-tone="good"] {
+  color: var(--good);
+}
+
+.status[data-tone="partial"] .dot {
+  border: 2px solid currentColor;
+  background: none;
+}
+
+.status[data-tone="bad"] {
+  color: var(--bad);
+}
+
+.status[data-tone="quiet"] {
+  color: var(--muted);
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.25;
+  }
+}

@@ -1,0 +1,36 @@
+.tick {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.legend {
+  padding: 0;
+  margin-bottom: 0.35rem;
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.75rem;
+  padding-inline: 0.85rem;
+  border: 1px solid var(--field);
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.choice:has(:checked) {
+  border-color: var(--pen);
+  background: var(--pen-wash);
+}
+
+.number {
+  max-width: 9rem;
+}

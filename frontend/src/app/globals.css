@@ -1,0 +1,292 @@
+@import "@fontsource-variable/readex-pro";
+
+/* A white page, ballpoint blue for what you can press, and a yellow highlighter.
+   The highlighter means one thing, "this needs you", and is used for nothing else. */
+:root {
+  --ink: #1a1d2e;
+  --muted: #585e74;
+  --line: #dfe3ee;
+  --field: #868da5;
+  --wash: #f4f6fb;
+  --pen: #2340c8;
+  --pen-deep: #1a2f97;
+  --pen-wash: #e9edfd;
+  --mark: #ffe74a;
+  --mark-wash: #fffbdc;
+  --mark-line: #e6cf2f;
+  --good: #12704a;
+  --bad: #b3261e;
+  --bad-wash: #fdf1f0;
+
+  --text-s: 0.875rem;
+  --text-m: 1rem;
+  --text-l: 1.25rem;
+  --text-xl: 1.75rem;
+  --text-xxl: clamp(2rem, 1.4rem + 2.2vw, 2.75rem);
+
+  --rail: 15rem;
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  color: var(--ink);
+  background: #fff;
+  font: 380 var(--text-m) / 1.6 "Readex Pro Variable", "Segoe UI", Tahoma, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+ul[class],
+ol[class] {
+  list-style: none;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 560;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: var(--text-xl);
+}
+
+h2 {
+  font-size: var(--text-l);
+}
+
+h3 {
+  font-size: var(--text-m);
+}
+
+strong,
+b {
+  font-weight: 560;
+}
+
+a {
+  color: var(--pen);
+  text-underline-offset: 0.2em;
+}
+
+a:hover {
+  color: var(--pen-deep);
+}
+
+:focus-visible {
+  outline: 3px solid var(--pen);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  color: inherit;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--pen);
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0;
+  flex: none;
+}
+
+.input {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--field);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.input:focus-visible {
+  outline-offset: 0;
+  border-radius: 10px;
+}
+
+textarea.input {
+  min-height: 6.5rem;
+  resize: vertical;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.5rem 1.15rem;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--pen);
+  color: #fff;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.button:hover {
+  background: var(--pen-deep);
+  color: #fff;
+}
+
+.button:focus-visible {
+  border-radius: 10px;
+}
+
+.button:disabled {
+  background: var(--line);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.button.plain {
+  background: #fff;
+  border-color: var(--field);
+  color: var(--ink);
+}
+
+.button.plain:hover:enabled,
+a.button.plain:hover {
+  background: var(--wash);
+}
+
+.button.danger {
+  background: var(--bad);
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pen);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+/* The highlighter stroke. */
+.mark {
+  padding: 0.06em 0.3em;
+  margin-inline: -0.3em;
+  background: linear-gradient(100deg, transparent 0.4em, var(--mark) 0.5em, var(--mark) calc(100% - 0.4em), transparent calc(100% - 0.3em));
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: var(--text-s);
+}
+
+.stack {
+  display: grid;
+  gap: 1rem;
+  /* A long address must wrap or scroll in its own box, not widen the page. */
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.stack.loose {
+  gap: 2.5rem;
+}
+
+.stack.tight {
+  gap: 0.35rem;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.spread {
+  justify-content: space-between;
+}
+
+.measure {
+  max-width: 68ch;
+}
+
+.prewrap {
+  white-space: pre-wrap;
+}
+
+.breaks {
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  background: var(--wash);
+}
+
+.notice.bad {
+  background: var(--bad-wash);
+  color: var(--bad);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+dialog {
+  width: min(28rem, calc(100vw - 2rem));
+  padding: 1.5rem;
+  border: 0;
+  border-radius: 16px;
+  color: inherit;
+}
+
+dialog::backdrop {
+  background: rgb(26 29 46 / 45%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

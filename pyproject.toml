@@ -55,6 +55,7 @@ files = [
     "marketing/tools/leads.py",
     "marketing/tools/media.py",
     "marketing/tools/messages.py",
+    "marketing/tools/page.py",
     "marketing/web/goal_jobs.py",
     "marketing/web/goal_forms.py",
     "marketing/web/goal_routes.py",

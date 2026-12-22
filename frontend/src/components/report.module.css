@@ -1,0 +1,66 @@
+.report {
+  max-width: 72ch;
+  overflow-wrap: anywhere;
+}
+
+.report > * + * {
+  margin-top: 1rem;
+}
+
+.report h1,
+.report h2,
+.report h3,
+.report h4 {
+  margin-top: 2rem;
+}
+
+.report > :first-child {
+  margin-top: 0;
+}
+
+.report ul,
+.report ol {
+  padding-inline-start: 1.5rem;
+}
+
+.report li + li {
+  margin-top: 0.35rem;
+}
+
+.report blockquote {
+  margin-inline: 0;
+  padding-inline-start: 1rem;
+  border-inline-start: 3px solid var(--line);
+  color: var(--muted);
+}
+
+.report pre {
+  overflow-x: auto;
+  padding: 1rem;
+  border-radius: 10px;
+  background: var(--wash);
+}
+
+.report hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+.report table {
+  border-collapse: collapse;
+  font-size: var(--text-s);
+  overflow-wrap: normal;
+}
+
+.report th,
+.report td {
+  min-width: 7rem;
+  padding: 0.5rem 1rem 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+}

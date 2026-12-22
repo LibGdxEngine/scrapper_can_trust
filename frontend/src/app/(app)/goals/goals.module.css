@@ -1,0 +1,64 @@
+/* The goals of a chain use each other's results, so they are drawn as steps on one line. */
+.chain {
+  counter-reset: step;
+}
+
+.chain > li {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+  padding: 0 0 1.75rem 3.25rem;
+  counter-increment: step;
+}
+
+.chain > li::before {
+  content: counter(step);
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: grid;
+  place-items: center;
+  width: 2.1rem;
+  height: 2.1rem;
+  border: 1.5px solid var(--pen);
+  border-radius: 50%;
+  background: #fff;
+  color: var(--pen);
+  font-weight: 500;
+}
+
+.chain > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset: 2.1rem auto 0 calc(1.05rem - 0.75px);
+  width: 1.5px;
+  background: var(--pen);
+}
+
+.chain > li:last-child {
+  padding-bottom: 0;
+}
+
+.step {
+  display: grid;
+  gap: 0.25rem;
+  max-width: 60ch;
+  padding-top: 0.35rem;
+}
+
+.step + a {
+  flex: none;
+}
+
+.soon {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
+  gap: 1.5rem 2.5rem;
+}
+
+@media (max-width: 36rem) {
+  .chain > li {
+    flex-direction: column;
+  }
+}

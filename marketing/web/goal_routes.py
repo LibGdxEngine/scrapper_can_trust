@@ -1,4 +1,4 @@
-"""The goal pages of the web app: goal cards, the start form, the run page, the leads page.
+"""The goal and lead routes of the web API: goal list, start form, run detail, approvals, leads.
 
 The web holds no goal logic. Everything is read and changed through
 `GoalRunner` (runs, steps, approvals, output, files, stop, redeliver) and
@@ -8,9 +8,9 @@ client's run, approval or lead exactly like a missing one, and so does every
 route here: 404 "No such run." / "No such lead.", whatever the id.
 
 Rules this module adds on top of the runner's:
-- every route needs the session; every POST carries the session's CSRF token
-  (the same check as the existing forms), and the app's same-origin
-  middleware refuses a POST from another site;
+- every route needs the session, and every POST the session's CSRF token
+  (both in `require_user`, app.py), and the app's same-origin middleware
+  refuses a POST from another site;
 - a goal run counts toward the account's daily run limit and the service's
   daily spend cap like an agent run; while a segment is executing it is the
   account's one active run, while parked or interrupted it is not; an
@@ -21,18 +21,24 @@ Rules this module adds on top of the runner's:
 - downloads are served only from the run's export folder, by the fixed
   names the runner returns (`export_paths`, `dry_run_files`); no part of a
   path ever comes from the request.
+
+The answers carry values as stored, never markup. The frontend decides how
+they are shown (frontend/src/lib/text.ts).
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
-from typing import Any
+from dataclasses import asdict
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi import FastAPI, HTTPException, Path, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field, model_validator
 
 from marketing.core.profile import profile_for_client
-from marketing.core.store import Run, UnfinishedRunExists
+from marketing.core.store import Approval, Run, UnfinishedRunExists
 from marketing.core.workspace import RunLocked, Workspace
 from marketing.goals import leadbook
 from marketing.goals.gate import OPEN_STATUSES, ApprovalError, DeliveryRefused, max_budget_usd
@@ -40,7 +46,7 @@ from marketing.goals.items import StartRefused
 from marketing.goals.runner import GoalRunner
 from marketing.goals.spec import GoalSpec
 from marketing.web import jobs as agent_jobs
-from marketing.web.goal_forms import args_text, cell, direction, form_fields, initial_values, parse_form
+from marketing.web.goal_forms import direction, form_fields, initial_values, read_inputs
 from marketing.web.goal_jobs import GoalJobs, GoalRefused
 from marketing.web.jobs import ACTIVE, client_for
 
@@ -75,8 +81,46 @@ BUSY = ("You already have a run in progress. Wait for it to finish, or stop it, 
         "before you start another.")
 
 
+RowId = Annotated[int, Path(ge=0, lt=2**63)]  # SQLite takes no larger number, and raises on one
+
+
+class Body(BaseModel):
+    """What a request sends. JSON can carry half of a surrogate pair (`"\\ud800"`),
+    which neither the database nor a hash accepts: refused here, as unreadable."""
+
+    @model_validator(mode="after")
+    def _is_text(self) -> Body:
+        json.dumps(self.model_dump(), ensure_ascii=False).encode()
+        return self
+
+
+class NewGoalRun(Body):
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+
+class ApprovalAnswer(Body):
+    action: str = ""
+    items: list[str] = Field(default_factory=list)
+
+
+class LeadChange(Body):
+    key: str = ""
+    status: str = ""
+
+
+def approval_json(approval: Approval) -> dict[str, Any]:
+    """An approval as the owner reads it: the question, the items with their text, and every other detail."""
+    payload = approval.payload
+    items = [{"key": item.get("key", ""), "channel": item.get("channel", ""),
+              "payload": item.get("payload") or {}, "text": item.get("text", "")}
+             for item in payload.get("items") or []]
+    details = {name: value for name, value in payload.items() if name not in ("question", "summary", "items")}
+    return {"id": approval.id, "kind": approval.kind, "point": approval.point, "status": approval.status,
+            "question": payload.get("question", ""), "summary": payload.get("summary", ""),
+            "items": items, "details": details, "decision": approval.decision}
+
+
 def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[[Request], Any],
-                    check_csrf: Callable[[Any, str], None], page: Callable[..., Response],
                     runs_left: Callable[[int], int], over_daily_cap: Callable[[float], bool]) -> None:
     """Add the goal and lead routes to the app.
 
@@ -130,57 +174,55 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
             return 503, "The service has reached its daily capacity. Please try again later."
         return 0, ""
 
-    # ---- goal cards ---------------------------------------------------------------------------
+    # ---- the list of goals ------------------------------------------------------------------
 
-    @app.get("/goals")
-    def goals_page(request: Request) -> Response:
+    @app.get("/api/goals")
+    def goals_list(request: Request) -> dict[str, Any]:
         session, client, _ = account(request)
         registry = runner.registry
         titles = {spec.key: spec.title for spec in registry.all()}
-        runs = store.list_runs(client=client, limit=RUNS_LISTED)
-        return page(request, "goals.html", session, ready=registry.ready(),
-                    soon=[spec for spec in registry.all() if spec.status == "spec_only"],
-                    runs=runs, titles=titles, words=STATUS_WORDS, runs_left=runs_left(session["user_id"]))
+        return {
+            "ready": [{"key": spec.key, "title": spec.title, "description": spec.description,
+                       "requires": spec.requires} for spec in registry.ready()],
+            "soon": [{"key": spec.key, "title": spec.title, "description": spec.description}
+                     for spec in registry.all() if spec.status == "spec_only"],
+            "runs": [{"id": run.id, "goal": run.goal, "title": titles.get(run.goal, run.goal),
+                      "status": run.status, "status_words": STATUS_WORDS.get(run.status, run.status),
+                      "cost_usd": run.cost_usd, "created_at": run.created_at}
+                     for run in store.list_runs(client=client, limit=RUNS_LISTED)],
+            "runs_left": runs_left(session["user_id"]),
+        }
 
     # ---- start ---------------------------------------------------------------------------------
 
-    def form_page(request: Request, session: Any, spec: GoalSpec, values: dict[str, Any] | None = None, *,
-                  status_code: int = 200, error: str = "", intake_link: bool = False,
-                  existing: int | None = None) -> Response:
-        fields = form_fields(spec.inputs) if spec.status == "ready" else []
-        return page(request, "goal_form.html", session, status_code=status_code, spec=spec, fields=fields,
-                    values=values if values is not None else initial_values(fields), error=error,
-                    intake_link=intake_link, existing=existing,
-                    runs_left=runs_left(session["user_id"]))
-
-    @app.get("/goals/{key}")
-    def goal_form(request: Request, key: str) -> Response:
+    @app.get("/api/goals/{key}")
+    def goal_form(request: Request, key: str) -> dict[str, Any]:
         session, _, _ = account(request)
         spec = spec_of(key)
         if spec is None:
             raise HTTPException(404, "No such goal.")
-        return form_page(request, session, spec)
+        fields = form_fields(spec.inputs) if spec.status == "ready" else []
+        return {"key": spec.key, "title": spec.title, "description": spec.description,
+                "ready": spec.status == "ready", "fields": [asdict(field) for field in fields],
+                "values": initial_values(fields), "runs_left": runs_left(session["user_id"])}
 
-    @app.post("/goals/{key}")
-    async def goal_start(request: Request, key: str) -> Response:
+    @app.post("/api/goals/{key}")
+    async def goal_start(request: Request, key: str, body: NewGoalRun) -> Response:
         session, client, workspace = account(request)
-        form = await request.form()
-        check_csrf(session, str(form.get("csrf", "")))
         spec = spec_of(key)
         if spec is None:
             raise HTTPException(404, "No such goal.")
+
+        def refuse(code: int, message: str, **extra: Any) -> Response:
+            return JSONResponse({"detail": message, **extra}, status_code=code)
+
         if spec.status != "ready":
             try:
                 runner.start(client, key, {})  # the runner's own refusal, before anything else is read
             except StartRefused as exc:
-                return form_page(request, session, spec, status_code=400, error=str(exc))
+                return refuse(400, str(exc))
             raise HTTPException(500, "A goal that is not ready was started.")  # start never allows it
-        fields = form_fields(spec.inputs)
-        inputs, shown = parse_form(fields, form)
-
-        def refuse(code: int, message: str, **extra: Any) -> Response:
-            return form_page(request, session, spec, shown, status_code=code, error=message, **extra)
-
+        inputs = read_inputs(form_fields(spec.inputs), body.inputs)
         user_id = session["user_id"]
         if runs_left(user_id) <= 0:
             return refuse(429, "You have used today's runs (goal runs and agent runs count together). "
@@ -191,29 +233,36 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
         if len(open_runs) >= MAX_UNFINISHED:
             return refuse(429, f"You have {len(open_runs)} goal runs that are not finished (waiting, "
                                f"interrupted or failed); at most {MAX_UNFINISHED} are allowed. Finish or "
-                               "stop one of them first: they are listed on the Goals page (/goals).")
+                               "stop one of them first: they are listed on the Goals page.")
         code, message = segment_refusal(request, user_id, client, min(spec.budget_usd, max_budget_usd()))
         if code:
             return refuse(code, message)
         try:
             run = runner.start(client, key, inputs)
         except StartRefused as exc:
-            missing = bool(profile_for_client(store, workspace).missing)
-            return refuse(400, str(exc), intake_link=missing)
+            profile = profile_for_client(store, workspace)
+            text = str(exc)
+            if profile.message and text == profile.message:  # it names a terminal command
+                text = f"Your business answers are incomplete. Still needed: {', '.join(profile.missing)}."
+            return refuse(400, text, needs_profile=bool(profile.missing))
+        except OverflowError:  # a run number no database row can have
+            return refuse(400, "A number in the form is too large.")
         except UnfinishedRunExists as exc:
             return refuse(409, f"You already have an unfinished {spec.title} run. Continue it or stop it "
                                "before you start another.", existing=exc.existing_id)
         goal_jobs(request).start(run.id, client)
-        return RedirectResponse(f"/goals/runs/{run.id}", status_code=303)
+        return JSONResponse({"id": run.id})
 
-    # ---- the run page -------------------------------------------------------------------------
+    # ---- one run -------------------------------------------------------------------------------
 
-    def run_page(request: Request, session: Any, client: str, workspace: Workspace, run_id: int, *,
-                 error: str = "", status_code: int = 200) -> Response:
+    @app.get("/api/goal-runs/{run_id}")
+    def goal_run(request: Request, run_id: RowId) -> dict[str, Any]:
+        _, client, workspace = account(request)
+        jobs = goal_jobs(request)
+        executing = jobs.executing(run_id)  # before the row: "not executing" then comes with the final status
         run = run_of(run_id, client)
         spec = spec_of(run.goal)
-        jobs = goal_jobs(request)
-        executing = jobs.executing(run_id)
+        approvals = runner.approvals(run_id, client=client)
         pending = runner.pending_approvals(run_id, client=client)
         output = runner.output(run_id, client=client) or {}
         records = output.get("records") or []
@@ -222,7 +271,6 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
         else:
             columns = sorted({name for record in records for name in (record.get("data") or {})})
         paths = runner.export_paths(run_id, client=client)
-        downloads = [name for name, which in DOWNLOADS.items() if paths[which].is_file()]
         redelivery = None
         if spec is not None and spec.deliver is not None and not executing:
             try:
@@ -230,112 +278,102 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
             except Exception:  # a preview must never break the page; the button is then not shown
                 redelivery = None
         lang, text_dir = output_dir(workspace)
-        return page(
-            request, "goal_run.html", session, status_code=status_code, error=error, run=run,
-            title=spec.title if spec is not None else run.goal, executing=executing,
-            note=jobs.notes.get(run_id, ""),
-            status_words=STATUS_WORDS.get(run.status, run.status),
-            reason_words=REASON_WORDS.get(run.reason, run.reason) if run.reason else "",
-            steps=runner.steps(run_id, client=client),
-            approvals=[a for a in runner.approvals(run_id, client=client) if a.status != "pending"],
-            pending=pending, records=records, columns=columns, report=run.report or {},
-            downloads=downloads, dry_runs=[path.name for path in runner.dry_run_files(run_id, client=client)],
-            outcomes=runner.delivery_outcomes(run_id, client=client),
-            can_resume=not executing and (run.status in ("queued", "interrupted", "failed")
-                                          or (run.status == "waiting_approval" and not pending)),
-            can_stop=run.status in OPEN_STATUSES,
-            can_redeliver=redelivery is not None and redelivery.possible,
-            lang=lang, dir=text_dir, args_text=args_text, cell=cell)
+        return {
+            "id": run.id, "goal": run.goal, "title": spec.title if spec is not None else run.goal,
+            "status": run.status, "status_words": STATUS_WORDS.get(run.status, run.status),
+            "reason": run.reason,
+            "reason_words": REASON_WORDS.get(run.reason, run.reason) if run.reason else "",
+            "error": run.error, "note": jobs.notes.get(run_id, ""), "executing": executing,
+            "created_at": run.created_at, "cost_usd": run.cost_usd, "budget_usd": run.budget_usd,
+            "steps": run.steps, "max_steps": run.max_steps,
+            "pending": [approval_json(a) for a in pending],
+            "answered": [approval_json(a) for a in approvals if a.status != "pending"],
+            "columns": columns,
+            "records": [{"key": r.get("key", ""), "status": r.get("status", ""), "data": r.get("data") or {}}
+                        for r in records],
+            "unmet": (run.report or {}).get("unmet") or [],
+            "downloads": [name for name, which in DOWNLOADS.items() if paths[which].is_file()],
+            "dry_runs": [path.name for path in runner.dry_run_files(run_id, client=client)],
+            "delivery": [{"key": o.key, "channel": o.channel, "status": o.status, "reason": o.reason}
+                         for o in runner.delivery_outcomes(run_id, client=client)],
+            "log": [{"seq": s.seq, "agent": s.agent, "kind": s.kind, "name": s.name, "summary": s.summary,
+                     "args": s.args, "cost_usd": s.cost_usd} for s in runner.steps(run_id, client=client)],
+            "can_resume": not executing and (run.status in ("queued", "interrupted", "failed")
+                                             or (run.status == "waiting_approval" and not pending)),
+            "can_stop": run.status in OPEN_STATUSES,
+            "can_redeliver": redelivery is not None and redelivery.possible,
+            "lang": lang, "dir": text_dir,
+        }
 
-    @app.get("/goals/runs/{run_id}")
-    def goal_run(request: Request, run_id: int) -> Response:
-        session, client, workspace = account(request)
-        return run_page(request, session, client, workspace, run_id)
-
-    @app.get("/goals/runs/{run_id}/status")
-    def goal_run_status(request: Request, run_id: int) -> Response:
+    @app.post("/api/goal-runs/{run_id}/approvals/{approval_id}")
+    def goal_answer(request: Request, run_id: RowId, approval_id: RowId,
+                    body: ApprovalAnswer) -> dict[str, Any]:
         _, client, _ = account(request)
-        run = run_of(run_id, client)
-        return JSONResponse({
-            "status": run.status, "reason": run.reason, "error": run.error,
-            "executing": goal_jobs(request).executing(run_id),
-            "cost_usd": run.cost_usd, "steps": run.steps,
-            "pending_approvals": [a.id for a in runner.pending_approvals(run_id, client=client)],
-        })
-
-    async def checked(request: Request, run_id: int) -> tuple[Any, str, Workspace, Any, Run]:
-        """Session, client, workspace, form and run of a POST on a run: CSRF checked, the account's run."""
-        session, client, workspace = account(request)
-        form = await request.form()
-        check_csrf(session, str(form.get("csrf", "")))
-        return session, client, workspace, form, run_of(run_id, client)
-
-    def back(run_id: int) -> Response:
-        return RedirectResponse(f"/goals/runs/{run_id}", status_code=303)
-
-    @app.post("/goals/runs/{run_id}/approvals/{approval_id}")
-    async def goal_answer(request: Request, run_id: int, approval_id: int) -> Response:
-        session, client, workspace, form, _ = await checked(request, run_id)
+        run_of(run_id, client)
         if approval_id not in {a.id for a in runner.approvals(run_id, client=client)}:
             raise HTTPException(404, "No such approval.")
-        action = str(form.get("action", ""))
-        items: list[str] | None = None
-        if action == "approve_selected":
-            items = [str(key) for key in form.getlist("items")]
-        reply = "approve" if action in ("approve", "approve_selected") else "reject"
+        # Named exactly: anything that is not one of the three must not count as a refusal.
+        if body.action not in ("approve", "approve_selected", "reject"):
+            raise HTTPException(400, "Approve or reject this question.")
+        items = body.items if body.action == "approve_selected" else None
+        reply = "reject" if body.action == "reject" else "approve"
         try:
             # Records the answer only; the owner continues the run with Resume.
             runner.answer(approval_id, reply, client=client, items=items)
         except ApprovalError as exc:
-            return run_page(request, session, client, workspace, run_id, error=str(exc), status_code=400)
-        return back(run_id)
+            raise HTTPException(400, str(exc)) from None
+        return {"ok": True}
 
-    @app.post("/goals/runs/{run_id}/resume")
-    async def goal_resume(request: Request, run_id: int) -> Response:
-        session, client, workspace, _, run = await checked(request, run_id)
+    @app.post("/api/goal-runs/{run_id}/resume")
+    async def goal_resume(request: Request, run_id: RowId) -> dict[str, Any]:
+        session, client, _ = account(request)
+        run = run_of(run_id, client)
         jobs = goal_jobs(request)
         pending = runner.pending_approvals(run_id, client=client)
         if jobs.executing(run_id):
-            return back(run_id)
+            return {"ok": True}
         if run.status not in ("queued", "interrupted", "failed", "waiting_approval") or pending:
-            message = (f"Answer the open question{'s' if len(pending) > 1 else ''} first." if pending
-                       else f"This run is {STATUS_WORDS.get(run.status, run.status).lower()}; "
-                            "it cannot be continued.")
-            return run_page(request, session, client, workspace, run_id, error=message, status_code=409)
+            raise HTTPException(409, f"Answer the open question{'s' if len(pending) > 1 else ''} first."
+                                if pending else
+                                f"This run is {STATUS_WORDS.get(run.status, run.status).lower()}; "
+                                "it cannot be continued.")
         code, message = segment_refusal(request, session["user_id"], client,
                                         max(0.0, run.budget_usd - run.cost_usd))
         if code:
-            return run_page(request, session, client, workspace, run_id, error=message, status_code=code)
+            raise HTTPException(code, message)
         try:
             jobs.start(run_id, client)
         except GoalRefused as exc:
-            return run_page(request, session, client, workspace, run_id, error=str(exc), status_code=409)
-        return back(run_id)
+            raise HTTPException(409, str(exc)) from None
+        return {"ok": True}
 
-    @app.post("/goals/runs/{run_id}/stop")
-    async def goal_stop(request: Request, run_id: int) -> Response:
-        _, client, _, _, _ = await checked(request, run_id)
+    @app.post("/api/goal-runs/{run_id}/stop")
+    def goal_stop(request: Request, run_id: RowId) -> dict[str, Any]:
+        _, client, _ = account(request)
+        run_of(run_id, client)
         # Written to the run row; an executing segment sees it before its next model call.
         runner.stop(run_id, client=client)
-        return back(run_id)
+        return {"ok": True}
 
-    @app.post("/goals/runs/{run_id}/redeliver")
-    async def goal_redeliver(request: Request, run_id: int) -> Response:
-        session, client, workspace, _, _ = await checked(request, run_id)
+    @app.post("/api/goal-runs/{run_id}/redeliver")
+    def goal_redeliver(request: Request, run_id: RowId) -> dict[str, Any]:
+        _, client, _ = account(request)
+        run_of(run_id, client)
         if goal_jobs(request).executing(run_id):
-            return back(run_id)
+            return {"ok": True}
         try:
             runner.redeliver(run_id, client=client)
-        except (DeliveryRefused, RunLocked) as exc:
-            message = str(exc) if isinstance(exc, DeliveryRefused) else (
-                "This goal is running for your account right now; try again when it has finished.")
-            return run_page(request, session, client, workspace, run_id, error=message, status_code=409)
-        return back(run_id)
+        except DeliveryRefused as exc:
+            raise HTTPException(409, str(exc)) from None
+        except RunLocked:
+            raise HTTPException(409, "This goal is running for your account right now; "
+                                     "try again when it has finished.") from None
+        return {"ok": True}
 
     # ---- files --------------------------------------------------------------------------------
 
-    @app.get("/goals/runs/{run_id}/files/{name}")
-    def goal_file(request: Request, run_id: int, name: str) -> Response:
+    @app.get("/api/goal-runs/{run_id}/files/{name}")
+    def goal_file(request: Request, run_id: RowId, name: str) -> Response:
         _, client, _ = account(request)
         run_of(run_id, client)
         which = DOWNLOADS.get(name)
@@ -346,8 +384,8 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
             raise HTTPException(404, "No such file.")
         return FileResponse(path, filename=name, media_type=MEDIA_TYPES[name])
 
-    @app.get("/goals/runs/{run_id}/outbox/{name}")
-    def goal_outbox_file(request: Request, run_id: int, name: str) -> Response:
+    @app.get("/api/goal-runs/{run_id}/outbox/{name}")
+    def goal_outbox_file(request: Request, run_id: RowId, name: str) -> Response:
         _, client, _ = account(request)
         run_of(run_id, client)
         files = {path.name: path for path in runner.dry_run_files(run_id, client=client)}
@@ -357,43 +395,29 @@ def add_goal_routes(app: FastAPI, *, runner: GoalRunner, require_user: Callable[
 
     # ---- leads --------------------------------------------------------------------------------
 
-    @app.get("/leads")
-    def leads_page(request: Request) -> Response:
-        session, client, workspace = account(request)
+    @app.get("/api/leads")
+    def leads_list(request: Request) -> dict[str, Any]:
+        _, client, workspace = account(request)
         lang, text_dir = output_dir(workspace)
-        return page(request, "leads.html", session, leads=leadbook.list_leads(store, client),
-                    statuses=leadbook.OWNER_STATUSES, lang=lang, dir=text_dir)
+        return {"leads": [asdict(lead) for lead in leadbook.list_leads(store, client)],
+                "statuses": list(leadbook.OWNER_STATUSES), "lang": lang, "dir": text_dir}
 
-    @app.post("/leads/status")
-    async def lead_status(request: Request) -> Response:
-        session, client, _ = account(request)
-        form = await request.form()
-        check_csrf(session, str(form.get("csrf", "")))
+    @app.post("/api/leads/status")
+    def lead_status(request: Request, body: LeadChange) -> dict[str, Any]:
+        _, client, _ = account(request)
         try:
-            leadbook.set_lead_status(store, client, str(form.get("key", "")), str(form.get("status", "")))
+            leadbook.set_lead_status(store, client, body.key, body.status)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         except LookupError:
             raise HTTPException(404, "No such lead.") from None
-        return RedirectResponse("/leads", status_code=303)
+        return {"ok": True}
 
-    @app.get("/leads/delete")
-    def lead_delete_confirm(request: Request, key: str = "") -> Response:
-        session, client, workspace = account(request)
+    @app.post("/api/leads/delete")
+    def lead_delete(request: Request, body: LeadChange) -> dict[str, Any]:
+        _, client, _ = account(request)
         try:
-            lead = leadbook.get_lead(store, client, key)
+            leadbook.delete_lead(store, client, body.key)
         except LookupError:
             raise HTTPException(404, "No such lead.") from None
-        lang, text_dir = output_dir(workspace)
-        return page(request, "lead_delete.html", session, lead=lead, lang=lang, dir=text_dir)
-
-    @app.post("/leads/delete")
-    async def lead_delete(request: Request) -> Response:
-        session, client, _ = account(request)
-        form = await request.form()
-        check_csrf(session, str(form.get("csrf", "")))
-        try:
-            leadbook.delete_lead(store, client, str(form.get("key", "")))
-        except LookupError:
-            raise HTTPException(404, "No such lead.") from None
-        return RedirectResponse("/leads", status_code=303)
+        return {"ok": True}

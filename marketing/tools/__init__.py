@@ -11,6 +11,7 @@ from marketing.tools.links import make_check_links
 from marketing.tools.media import POST_IMAGE_COST, make_post_image
 from marketing.tools.messages import make_read_first_messages
 from marketing.tools.metering import TAVILY_EXTRACT, TAVILY_SEARCH, ToolCost, ToolDef, report_cost
+from marketing.tools.page import make_read_page
 
 __all__ = ["ToolCost", "ToolDef", "Toolbox", "report_cost"]
 
@@ -50,6 +51,7 @@ class Toolbox:
         "find_businesses": "spend",   # business listings from treg (Maps) or Tavily, billed per call
         "generate_post_image": "spend",  # one image per post from the image provider, billed per image
         "read_first_messages": "read",   # a lead's first messages from the goals store, no money
+        "read_page": "read",             # one public page in a local headless Chrome, no key and no bill
     }
 
     # The cost rule of every spend tool, required like its effect: a goal run
@@ -80,6 +82,8 @@ class Toolbox:
             "generate_post_image": lambda: make_post_image(self),
             # Reads the store the goal runner hands over in `services`.
             "read_first_messages": lambda: make_read_first_messages(self),
+            # Chrome starts at the first read only; `services["page_loader"]` replaces it (tests).
+            "read_page": lambda: make_read_page(self),
         }
         self._built: dict = {}
         missing = set(self._builders) - set(self.EFFECTS)

@@ -361,6 +361,7 @@ def test_command_line_intake_uses_the_project_store(tmp_path, monkeypatch):
 def web(tmp_path, monkeypatch):
     monkeypatch.setattr(web_app, "SECURE_COOKIES", False)
     app = create_app(db_path=tmp_path / "web.db", clients_dir=tmp_path / "clients",
+                     frontend_dir=tmp_path / "no-frontend",
                      manager_options={"model_factory": lambda name: None})
     with TestClient(app) as client:
         yield client, tmp_path
@@ -368,27 +369,31 @@ def web(tmp_path, monkeypatch):
 
 def sign_up(client, email):
     client.cookies.clear()
-    r = client.post("/signup", data={"email": email, "password": "correct horse battery"})
-    assert r.url.path == "/intake"
+    r = client.post("/api/signup", json={"email": email, "password": "correct horse battery"})
+    assert r.status_code == 200, r.text
 
 
-def csrf_of(client):
-    return re.search(r'name="csrf" value="([^"]+)"', client.get("/intake").text).group(1)
+def save(client, answers):
+    csrf = client.get("/api/session").json()["csrf"]
+    return client.post("/api/profile", json={"answers": answers}, headers={"X-CSRF-Token": csrf})
 
 
-def test_web_intake_shows_the_new_questions_with_dir_auto(web):
+def test_web_intake_shows_the_new_questions(web):
     client, _ = web
     sign_up(client, "a@example.com")
-    page = client.get("/intake").text
+    form = client.get("/api/profile").json()
+    questions = {q["key"]: q for q in form["questions"]}
+    assert list(questions) == [q.key for q in intake.QUESTIONS]  # all of them, in the intake's order
     for key in ("business_name", "output_language", "visual"):
-        assert re.search(rf'<input type="text" id="{key}" name="{key}" dir="auto"', page), key
+        assert questions[key]["text"] and questions[key]["required"] is False, key
+    assert form["answers"] == {} and form["missing"] == []
 
 
 def test_web_intake_writes_the_store_row_and_brand_md(web):
     client, tmp = web
     sign_up(client, "a@example.com")
-    r = client.post("/intake", data={"csrf": csrf_of(client), **ARABIC_ANSWERS})
-    assert r.url.path == "/app"
+    r = save(client, ARABIC_ANSWERS)
+    assert r.status_code == 200 and r.json() == {"ok": True}
     store = Store(tmp / "web.db")  # the app's own database file
     row = store.get_profile("user1")
     assert row is not None and row.answers["business_name"] == "بيت اللُّغة Bayt"
@@ -401,18 +406,19 @@ def test_web_intake_prefills_from_stored_answers_and_lists_missing(web):
     client, _ = web
     sign_up(client, "a@example.com")
     answers = {k: v for k, v in ARABIC_ANSWERS.items() if k != "voice"}
-    client.post("/intake", data={"csrf": csrf_of(client), **answers})
-    page = client.get("/intake").text
-    assert 'value="بيت اللُّغة Bayt"' in page
-    assert "Goal runs also need: Voice and tone." in page
+    assert save(client, answers).status_code == 200
+    form = client.get("/api/profile").json()
+    assert form["answers"] == answers
+    assert form["missing"] == ["Voice and tone"]
 
 
 def test_a_second_account_cannot_read_the_first_ones_profile(web):
     client, tmp = web
     sign_up(client, "a@example.com")
-    client.post("/intake", data={"csrf": csrf_of(client), **ARABIC_ANSWERS})
+    assert save(client, ARABIC_ANSWERS).status_code == 200
     sign_up(client, "b@example.com")
-    page = client.get("/intake").text
-    assert "بيت اللُّغة" not in page and "Goal runs also need" not in page
+    r = client.get("/api/profile")
+    assert r.json()["answers"] == {} and r.json()["missing"] == []
+    assert "بيت اللُّغة" not in r.text
     assert Store(tmp / "web.db").get_profile("user2") is None
     assert not (tmp / "clients" / "user2" / "brand.md").exists()

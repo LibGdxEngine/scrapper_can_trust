@@ -216,10 +216,14 @@ class JobManager:
                 return result["messages"][-1].text
 
     def _finish(self, job: Job, status: str, *, reply: str = "", error: str = "") -> None:
-        job.status = status
         job.log.append(f"Run {status}." + (f" {error}" if error else ""))
-        self.db.update_run(job.run_id, status=status, reply=reply, error=error,
-                           cost=round(job.tracker.total_cost(), 4), finished_at=time.time())
+        try:
+            self.db.update_run(job.run_id, status=status, reply=reply, error=error,
+                               cost=round(job.tracker.total_cost(), 4), finished_at=time.time())
+        finally:
+            # Last: the page stops asking once it reads a final status, so the reply must be stored by
+            # then. Also when storing it failed: a job left active would block the account's next run.
+            job.status = status
 
 
 # --- the files a user may read --------------------------------------------------

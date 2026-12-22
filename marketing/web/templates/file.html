@@ -1,8 +1,0 @@
-{% extends "base.html" %}
-{% block title %}{{ path }}{% endblock %}
-{% block content %}
-<p><a href="/app">&larr; Back</a></p>
-<div class="row"><h1 style="margin:0">{{ path }}</h1>
-<a class="button secondary" href="/files/download?path={{ path|urlencode }}">Download</a></div>
-<pre dir="auto">{{ text }}</pre>
-{% endblock %}

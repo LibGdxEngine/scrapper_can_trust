@@ -93,7 +93,8 @@ class Limiter:
 
 
 def same_token(a: str | None, b: str | None) -> bool:
-    return bool(a) and bool(b) and hmac.compare_digest(a, b)
+    # As bytes: compare_digest raises on text that is not ASCII, such as an invite code typed in Arabic.
+    return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
 def signup_problem(email: str, password: str) -> str | None:

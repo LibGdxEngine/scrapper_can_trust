@@ -12,8 +12,12 @@ import os
 from langchain_tavily import TavilyExtract, TavilySearch
 
 
-def make_search() -> TavilySearch:
-    return TavilySearch(max_results=int(os.getenv("TAVILY_MAX_RESULTS", "5")))
+def make_search(max_results: int | None = None) -> TavilySearch:
+    """The search tool. max_results: a fixed result count for a caller that
+    needs one (tools/leads.py, listings); None: TAVILY_MAX_RESULTS."""
+    if max_results is None:
+        max_results = int(os.getenv("TAVILY_MAX_RESULTS", "5"))
+    return TavilySearch(max_results=max_results)
 
 
 def make_extract() -> TavilyExtract:
